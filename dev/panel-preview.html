@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>面板样式预览</title>
+  <style>
+    html, body { height: 100%; }
+    body {
+      margin: 0;
+      background:
+        radial-gradient(1200px 600px at 20% -10%, #dbeafe, transparent 60%),
+        #eef2f9;
+      font-family: -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    }
+    .panel { position: absolute !important; left: 24px !important; top: 24px !important; right: auto !important; }
+    .panel .chip { max-width: 160px; }
+  </style>
+</head>
+<body>
+  <div id="host"></div>
+  <script src="../content/panel-css.js"></script>
+  <script src="../content/md.js"></script>
+  <script>
+    const styleText = window.AISOUTI_CSS;
+
+    const ICON = {
+      shot: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8.5V6a2 2 0 0 1 2-2h2.5"/><path d="M15.5 4H18a2 2 0 0 1 2 2v2.5"/><path d="M20 15.5V18a2 2 0 0 1-2 2h-2.5"/><path d="M8.5 20H6a2 2 0 0 1-2-2v-2.5"/></svg>',
+      history: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 2.6-6.3"/><path d="M3 4.5V9h4.5"/><path d="M12 8v4.2l2.8 1.8"/></svg>',
+      settings: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h6M14 7h6M4 12h10M18 12h2M4 17h3M11 17h9"/><circle cx="12" cy="7" r="2"/><circle cx="16" cy="12" r="2"/><circle cx="9" cy="17" r="2"/></svg>',
+      min: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M5 12h14"/></svg>',
+      close: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
+      copy: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2.2"/><path d="M5.5 15V5.5A2 2 0 0 1 7.5 3.5H15"/></svg>',
+      refresh: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11.5a8 8 0 1 1-2.4-5.4"/><path d="M20 4v5h-5"/></svg>',
+      send: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5"/><path d="M6 11l6-6 6 6"/></svg>'
+    };
+
+    const shot = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(`
+      <svg xmlns="http://www.w3.org/2000/svg" width="720" height="180">
+        <rect width="720" height="180" fill="#ffffff"/>
+        <text x="24" y="48" font-size="22" fill="#111827" font-family="PingFang SC, Microsoft YaHei">7. 已知函数 f(x)=x²-4x+3，则 f(x) 在区间 [0,3] 上的</text>
+        <text x="24" y="86" font-size="22" fill="#111827" font-family="PingFang SC, Microsoft YaHei">最小值为（  ）</text>
+        <text x="24" y="132" font-size="21" fill="#374151" font-family="PingFang SC, Microsoft YaHei">A. 0        B. -1        C. 1        D. 3</text>
+      </svg>`);
+
+    const sample = [
+      '## 答案',
+      '',
+      '选 **B**，即 $f(x)_{\\min} = -1$。',
+      '',
+      '## 解析',
+      '',
+      '把二次函数配方：',
+      '',
+      '$$f(x) = x^2 - 4x + 3 = (x-2)^2 - 1$$',
+      '',
+      '1. 对称轴为 $x = 2$，开口向上，因此最小值在顶点取得；',
+      '2. 顶点 $x=2$ 落在区间 $[0,3]$ 内，所以最小值 $f(2) = -1$；',
+      '3. 端点值 $f(0)=3$、$f(3)=0$ 都比 $-1$ 大。',
+      '',
+      '| 位置 | $x$ | $f(x)$ |',
+      '| :--- | :---: | ---: |',
+      '| 左端点 | 0 | 3 |',
+      '| 顶点 | 2 | **-1** |',
+      '| 右端点 | 3 | 0 |',
+      '',
+      '> 易错点：先判断对称轴是否落在给定区间内，再比较端点值。'
+    ].join('\n');
+
+    const host = document.getElementById('host');
+    const shadow = host.attachShadow({ mode: 'open' });
+    const style = document.createElement('style');
+    style.textContent = styleText;
+    shadow.appendChild(style);
+
+    const root = document.createElement('div');
+    root.className = 'root';
+    root.innerHTML = `
+      <section class="panel">
+        <div class="bar">
+          <div class="brand">
+            <div class="logo">AI</div>
+            <div class="title">AI 搜题</div>
+            <span class="chip">qwen-vl-max-latest</span>
+          </div>
+          <div class="acts">
+            <button class="btn-ico" title="截图搜题（Alt+S）">${ICON.shot}</button>
+            <button class="btn-ico" title="历史记录">${ICON.history}</button>
+            <button class="btn-ico" title="设置">${ICON.settings}</button>
+            <button class="btn-ico" title="收起">${ICON.min}</button>
+            <button class="btn-ico" title="关闭">${ICON.close}</button>
+          </div>
+        </div>
+        <div class="body">
+          <div class="qcard">
+            <div class="qhead"><span>题目截图</span></div>
+            <img class="qthumb" alt="题目截图" src="${shot}">
+          </div>
+          <div class="md answer">${window.AISoutiMD.render(sample)}</div>
+          <div class="tools">
+            <button class="tbtn">${ICON.copy}<span>复制答案</span></button>
+            <button class="tbtn">${ICON.refresh}<span>重新生成</span></button>
+          </div>
+        </div>
+        <div class="status">
+          <span><span class="dot"></span>已完成 · 6.2s</span>
+          <span>qwen-vl-max-latest</span>
+        </div>
+        <div class="composer">
+          <textarea rows="1" placeholder="继续追问，例如：为什么选 C？"></textarea>
+          <button class="send">${ICON.send}</button>
+        </div>
+      </section>`;
+    shadow.appendChild(root);
+  </script>
+</body>
+</html>

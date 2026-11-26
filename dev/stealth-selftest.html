@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>隐身模式 · 页面侧自测台</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; padding: 28px 32px 64px; font: 14px/1.65 -apple-system, "Segoe UI", "Microsoft YaHei", sans-serif; background: #0f1115; color: #e6e9ef; }
+  h1 { margin: 0 0 6px; font-size: 20px; }
+  p.lead { margin: 0 0 20px; color: #9aa4b2; max-width: 78ch; }
+  code { background: #1b2028; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+  .env { display: inline-block; margin-bottom: 18px; padding: 4px 10px; border-radius: 999px; font-size: 12px; background: #2a2118; color: #f0b429; }
+  .env.on { background: #12261b; color: #52d273; }
+  table { border-collapse: collapse; width: 100%; max-width: 980px; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #232a34; vertical-align: top; }
+  th { color: #8b96a5; font-weight: 600; font-size: 12px; letter-spacing: .3px; }
+  td.num { font-variant-numeric: tabular-nums; font-weight: 600; }
+  .good { color: #52d273; }
+  .bad { color: #ff6b6b; }
+  .idle { color: #8b96a5; font-weight: 400; }
+  .bar { display: flex; gap: 10px; flex-wrap: wrap; margin: 18px 0 24px; }
+  button { padding: 7px 14px; border-radius: 8px; border: 1px solid #2f3846; background: #1a2029; color: #e6e9ef; font: inherit; font-size: 13px; cursor: pointer; }
+  button:hover { border-color: #3d4a5c; background: #202832; }
+  .note { max-width: 78ch; color: #9aa4b2; font-size: 13px; margin-top: 26px; }
+  .note b { color: #d6dae2; }
+  ol { padding-left: 20px; }
+</style>
+</head>
+<body>
+<h1>隐身模式 · 页面侧自测台</h1>
+<p class="lead">
+  这一页扮演「有检测机制的网站」：它用页面能用的所有手段去查 <b>用户有没有切屏、扩展有没有往 DOM 里塞东西</b>。
+  左边是<b>页面看到的值</b>，右边是<b>真实发生的值</b>（用补丁前保存的原生 API 测出来）。开启隐身模式后，两边应该彻底对不上。
+</p>
+<div id="env" class="env">检测中…</div>
+
+<div class="bar">
+  <button id="btn-switch">① 切一次标签页（再切回来）</button>
+  <button id="btn-inject">② 模拟扩展注入一个面板节点</button>
+  <button id="btn-hit">③ 测 elementFromPoint 命中</button>
+  <button id="btn-reset">清零</button>
+</div>
+
+<table>
+  <thead>
+    <tr><th style="width:32%">检测手段</th><th style="width:22%">页面看到的值</th><th style="width:22%">真实发生的值</th><th>说明</th></tr>
+  </thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<div class="note">
+  <b>怎么跑</b>
+  <ol>
+    <li>扩展设置页 → 打开「隐身模式」，同意「读取和更改所有网站的数据」。</li>
+    <li>在本项目根目录起一个静态服务：<code>python -m http.server 8000</code></li>
+    <li>访问 <code>http://127.0.0.1:8000/dev/stealth-selftest.html?aqtest=1</code>（<code>?aqtest=1</code> 是打开原生探针的开关，去掉它这页就只能看到「页面看到的值」）。</li>
+    <li>点按钮 ①②③，再切一次标签页看两列是否分叉。关掉隐身模式刷新本页，两列就会一致——那正是普通插件被抓住的样子。</li>
+  </ol>
+  <b>为什么 file:// 不行</b>：隐身补丁只匹配 <code>http/https</code> 页面，本地文件需要用 http 服务打开。<br>
+  <b>注意</b>：如果在真实考试站点上测试，切标签页本身会被平台按它自己的规则记账——本页只是本地验证补丁是否生效，别拿去试探真实考场。
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var RAW = window.__AQ_RAW__ || null;
+  var env = document.getElementById('env');
+  env.className = 'env' + (RAW ? ' on' : '');
+  env.textContent = RAW
+    ? '隐身补丁已注入 · 原生探针可用'
+    : '未检测到补丁（隐身模式关闭，或本页不是通过 http 打开）';
+
+  var counts = {
+    seenVisibility: 0,
+    seenBlur: 0,
+    seenFocus: 0,
+    seenMouseLeave: 0,
+    realVisibility: 0,
+    realBlur: 0,
+    realFocus: 0,
+    realMouseLeave: 0,
+    seenInjected: 0,
+    realInjected: 0,
+    seenHit: '',
+    realHit: ''
+  };
+
+  var state = { realHidden: '?', realFocus: '?', seenHidden: '?', seenFocus: '?' };
+
+  function rawAdd(target, type, fn, opts) {
+    if (RAW) return RAW.addEventListener.call(target, type, fn, opts);
+    return target.addEventListener(type, fn, opts);
+  }
+  function rawHasFocus() {
+    if (RAW) return RAW.hasFocus.call(document);
+    return document.hasFocus();
+  }
+  function rawHidden() {
+    if (RAW && RAW.hidden) return RAW.hidden.call(document);
+    return document.hidden;
+  }
+
+  /* ---- 页面侧（会被补丁影响）：这是网站真正能拿到的东西 ---- */
+  document.addEventListener('visibilitychange', function () { counts.seenVisibility += 1; });
+  window.addEventListener('blur', function () { counts.seenBlur += 1; });
+  window.addEventListener('focus', function () { counts.seenFocus += 1; });
+  document.addEventListener('mouseleave', function (e) { if (!e.relatedTarget) counts.seenMouseLeave += 1; });
+
+  /* ---- 原生探针（补丁前保存的引用）：真实发生了什么 ---- */
+  rawAdd(document, 'visibilitychange', function () { counts.realVisibility += 1; });
+  rawAdd(window, 'blur', function () { counts.realBlur += 1; });
+  rawAdd(window, 'focus', function () { counts.realFocus += 1; });
+  rawAdd(document, 'mouseleave', function (e) { if (!e.relatedTarget) counts.realMouseLeave += 1; });
+
+  /* ---- MutationObserver：页面能不能看到被注入的节点 ---- */
+  function watchObserver(Ctor, key) {
+    if (!Ctor) return;
+    var mo = new Ctor(function (records) {
+      records.forEach(function (r) {
+        for (var i = 0; i < r.addedNodes.length; i += 1) {
+          var node = r.addedNodes[i];
+          if (node.nodeType === 1 && node.hasAttribute && node.hasAttribute('data-aq')) counts[key] += 1;
+        }
+      });
+    });
+    mo.observe(document.documentElement, { childList: true, subtree: true });
+  }
+  watchObserver(window.MutationObserver, 'seenInjected');       // 页面的（已被补丁过滤）
+  watchObserver(RAW && RAW.MutationObserver, 'realInjected');   // 原生
+
+  /* ---- 轮询状态：hidden / hasFocus ---- */
+  setInterval(function () {
+    state.seenHidden = document.hidden ? 'true' : 'false';
+    state.seenFocus = document.hasFocus() ? 'true' : 'false';
+    state.realHidden = rawHidden() ? 'true' : 'false';
+    state.realFocus = rawHasFocus() ? 'true' : 'false';
+    render();
+  }, 250);
+
+  /* ---- 渲染 ---- */
+  var ROWS = [
+    { name: 'visibilitychange 次数', seen: function () { return counts.seenVisibility; }, real: function () { return counts.realVisibility; },
+      note: '切屏最核心的信号。真实值 > 0 而页面值 = 0 才算藏住了。' },
+    { name: 'window blur 次数', seen: function () { return counts.seenBlur; }, real: function () { return counts.realBlur; },
+      note: '失去焦点。考试系统用它统计「切屏次数」。' },
+    { name: 'window focus 次数', seen: function () { return counts.seenFocus; }, real: function () { return counts.realFocus; },
+      note: '和 blur 配对，只藏 blur 会留下「只有回来没有离开」的异常。' },
+    { name: '鼠标移出窗口次数', seen: function () { return counts.seenMouseLeave; }, real: function () { return counts.realMouseLeave; },
+      note: 'document 上 relatedTarget 为空的 mouseleave。' },
+    { name: 'document.hidden', seen: function () { return state.seenHidden; }, real: function () { return state.realHidden; },
+      note: '轮询党用它，比事件更难骗；补丁里是 getter 级替换。' },
+    { name: 'document.hasFocus()', seen: function () { return state.seenFocus; }, real: function () { return state.realFocus; },
+      note: '直接问「我还在前台吗」。' },
+    { name: 'MutationObserver 看到注入节点', seen: function () { return counts.seenInjected; }, real: function () { return counts.realInjected; },
+      note: '点按钮 ② 会插一个 data-aq 节点再删掉。' },
+    { name: 'elementFromPoint 命中', seen: function () { return counts.seenHit || '—'; }, real: function () { return counts.realHit || '—'; },
+      note: '点按钮 ③ 铺一层 data-aq 遮罩，再看命中结果。' }
+  ];
+
+  var table = document.getElementById('rows');
+
+  function cell(text, cls) {
+    var td = document.createElement('td');
+    td.className = 'num' + (cls ? ' ' + cls : '');
+    td.textContent = text;
+    return td;
+  }
+
+  function render() {
+    table.textContent = '';
+    ROWS.forEach(function (row) {
+      var seen = String(row.seen());
+      var real = String(row.real());
+      var tr = document.createElement('tr');
+      var name = document.createElement('td');
+      name.textContent = row.name;
+      tr.appendChild(name);
+
+      var hiding = seen !== real;
+      tr.appendChild(cell(seen, hiding ? 'idle' : 'bad'));
+      tr.appendChild(cell(real, real === '0' || real === 'false' ? 'idle' : 'good'));
+
+      var note = document.createElement('td');
+      note.textContent = row.note;
+      tr.appendChild(note);
+      table.appendChild(tr);
+    });
+  }
+
+  /* ---- 按钮 ---- */
+  document.getElementById('btn-switch').addEventListener('click', function () {
+    var w = window.open('', '_blank');
+    if (w) setTimeout(function () { try { w.close(); } catch (e) { /* ignore */ } }, 1200);
+    // 不弹窗也能制造一次失焦：把焦点交给地址栏
+    setTimeout(function () { try { window.blur(); } catch (e) { /* ignore */ } }, 200);
+  });
+
+  document.getElementById('btn-inject').addEventListener('click', function () {
+    var host = document.createElement('div');
+    host.setAttribute('data-aq', '');
+    host.style.cssText = 'position:fixed;right:12px;top:12px;width:120px;height:60px;z-index:2147483000;background:#1a2029;border:1px solid #2f3846;border-radius:8px;';
+    document.documentElement.insertBefore(host, document.documentElement.firstChild);
+    setTimeout(function () { host.remove(); }, 1500);
+  });
+
+  document.getElementById('btn-hit').addEventListener('click', function () {
+    var veil = document.createElement('div');
+    veil.setAttribute('data-aq', '');
+    veil.style.cssText = 'position:fixed;inset:0;z-index:2147483000;background:rgba(0,0,0,.35);';
+    document.documentElement.insertBefore(veil, document.documentElement.firstChild);
+
+    var x = Math.round(window.innerWidth / 2);
+    var y = Math.round(window.innerHeight / 2);
+    var seenEl = document.elementFromPoint(x, y);
+    var realEl = RAW && RAW.elementFromPoint ? RAW.elementFromPoint.call(document, x, y) : seenEl;
+
+    function label(el) {
+      if (!el) return 'null';
+      var tag = el.tagName ? el.tagName.toLowerCase() : '?';
+      if (el.hasAttribute && el.hasAttribute('data-aq')) return tag + '[data-aq]';
+      return tag + (el.id ? '#' + el.id : '');
+    }
+
+    counts.seenHit = label(seenEl);
+    counts.realHit = label(realEl);
+    veil.remove();
+    render();
+  });
+
+  document.getElementById('btn-reset').addEventListener('click', function () {
+    Object.keys(counts).forEach(function (k) { counts[k] = typeof counts[k] === 'number' ? 0 : ''; });
+    render();
+  });
+
+  render();
+})();
+</script>
+</body>
+</html>

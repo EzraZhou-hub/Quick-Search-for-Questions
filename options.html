@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>AI 搜题助手 · 设置</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <div class="page">
+    <header class="hero">
+      <div class="logo">AI</div>
+      <div class="hero-text">
+        <h1>AI 搜题助手</h1>
+        <p>框选题目截图或选中文字，直接由你自己的大模型给出答案与解析。</p>
+      </div>
+      <span class="badge">v1.2.0</span>
+    </header>
+
+    <main>
+      <section class="card">
+        <div class="card-head">
+          <h2>模型接口</h2>
+          <span class="tag">OpenAI 兼容</span>
+        </div>
+        <p class="hint">任何兼容 <code>/chat/completions</code> 的接口都能用。截图搜题需要<b>视觉模型</b>（如 qwen-vl、glm-4v、gpt-4o）。</p>
+
+        <div class="field">
+          <div class="label-row">
+            <label for="provider">服务商预设</label>
+            <a id="keyLink" class="link" target="_blank" rel="noopener noreferrer" hidden>去申请 API Key ↗</a>
+          </div>
+          <select id="provider"></select>
+        </div>
+
+        <div class="field">
+          <label for="baseUrl">Base URL</label>
+          <input id="baseUrl" type="text" spellcheck="false" autocomplete="off"
+                 placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1">
+          <p class="hint" id="baseUrlHint">填到版本号即可，插件会自动补 <code>/chat/completions</code>。</p>
+        </div>
+
+        <div class="field">
+          <label for="apiKey">API Key</label>
+          <div class="row">
+            <input id="apiKey" type="password" spellcheck="false" autocomplete="off" placeholder="sk-...">
+            <button id="toggleKey" class="btn ghost" type="button">显示</button>
+          </div>
+          <p class="hint">只保存在本机浏览器（chrome.storage.local），不会上传到任何第三方服务器。</p>
+        </div>
+
+        <div class="field">
+          <label for="model">模型名称</label>
+          <input id="model" type="text" spellcheck="false" autocomplete="off" placeholder="qwen-vl-max-latest">
+          <p class="hint" id="modelHint"></p>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>回答偏好</h2>
+        </div>
+
+        <div class="field">
+          <div class="label-row">
+            <label for="temperature">温度</label>
+            <span class="pill" id="tempVal">0.2</span>
+          </div>
+          <input id="temperature" type="range" min="0" max="1" step="0.05">
+          <p class="hint">越低越稳定。解题建议 0 ~ 0.3，需要发散讲解时可调高。</p>
+        </div>
+
+        <div class="field">
+          <label for="maxTokens">最大输出 tokens<span class="opt">可选</span></label>
+          <input id="maxTokens" type="number" min="0" max="32000" step="128" placeholder="0 = 使用模型默认值">
+        </div>
+
+        <label class="check">
+          <input id="stream" type="checkbox">
+          <span>流式输出（边生成边显示，推荐）</span>
+        </label>
+        <label class="check">
+          <input id="selectionBubble" type="checkbox">
+          <span>选中文字后显示「解答选中的题目」气泡</span>
+        </label>
+
+        <details class="advanced">
+          <summary>系统提示词（决定答案结构与语气）</summary>
+          <textarea id="systemPrompt" rows="12" spellcheck="false"></textarea>
+          <div class="row end">
+            <button id="resetPrompt" class="btn ghost" type="button">恢复默认</button>
+          </div>
+        </details>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>隐身模式</h2>
+          <span class="tag" id="stealthTag">未开启</span>
+        </div>
+        <p class="hint">
+          开启后，扩展会在页面脚本之前注入一层补丁：<b>切屏（visibilitychange / blur）、页面隐藏、鼠标移出窗口、DOM 注入痕迹、elementFromPoint 命中</b> 全部对页面不可见，<code>document.hidden</code>、<code>hasFocus()</code> 一律返回「还在页面上」。
+        </p>
+        <label class="check">
+          <input id="stealth" type="checkbox">
+          <span>启用隐身模式（需要「读取和更改所有网站的数据」权限）</span>
+        </label>
+        <p class="hint" id="stealthHint">
+          只改写页面侧的检测 API，不改动页面任何内容；关掉开关即时还原。已打开的页面需要刷新一次才会生效。
+        </p>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>怎么用</h2>
+        </div>
+        <ul class="tips">
+          <li><b>截图搜题</b>：点浏览器工具栏上的图标，或按 <kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>X</kbd>，然后拖动鼠标框选题目。</li>
+          <li><b>划词搜题</b>：选中题干文字 → 点浮出的气泡，或右键「用 AI 解答选中的题目」。</li>
+          <li><b>连续追问</b>：在答题面板底部输入问题，<kbd>Enter</kbd> 发送，<kbd>Shift</kbd>+<kbd>Enter</kbd> 换行。</li>
+          <li><b>备用快捷键</b>：<kbd>Alt</kbd>+<kbd>S</kbd> / <kbd>Alt</kbd>+<kbd>Q</kbd> / <kbd>Alt</kbd>+<kbd>X</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>；焦点在题目 iframe 里也能用。</li>
+          <li><b>改快捷键</b>：打开 <code>chrome://extensions/shortcuts</code>（需手动粘贴到地址栏）。</li>
+          <li>答案里的公式是原生 MathML 渲染，可选中复制；「复制答案」复制的是 Markdown 原文。</li>
+        </ul>
+      </section>
+    </main>
+
+    <footer class="footer">
+      <div class="status" id="status" role="status"></div>
+      <div class="actions">
+        <button id="test" class="btn ghost" type="button">测试连接</button>
+        <button id="save" class="btn primary" type="button">保存设置</button>
+      </div>
+    </footer>
+  </div>
+
+  <script src="options.js"></script>
+</body>
+</html>
