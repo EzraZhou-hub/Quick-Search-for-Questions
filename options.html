@@ -14,7 +14,7 @@
         <h1>AI 搜题助手</h1>
         <p>框选题目截图或选中文字，直接由你自己的大模型给出答案与解析。</p>
       </div>
-      <span class="badge">v1.2.0</span>
+      <span class="badge">v1.2.1</span>
     </header>
 
     <main>
@@ -23,7 +23,7 @@
           <h2>模型接口</h2>
           <span class="tag">OpenAI 兼容</span>
         </div>
-        <p class="hint">任何兼容 <code>/chat/completions</code> 的接口都能用。截图搜题需要<b>视觉模型</b>（如 qwen-vl、glm-4v、gpt-4o）。</p>
+        <p class="hint">任何兼容 <code>/chat/completions</code> 的接口都能用。截图搜题需要<b>多模态模型</b>（如 qwen-vl、glm-4v、gpt-4o、deepseek-flash）。</p>
 
         <div class="field">
           <div class="label-row">
@@ -115,7 +115,8 @@
           <h2>怎么用</h2>
         </div>
         <ul class="tips">
-          <li><b>截图搜题</b>：点浏览器工具栏上的图标，或按 <kbd>Ctrl</kbd><kbd>Shift</kbd><kbd>X</kbd>，然后拖动鼠标框选题目。</li>
+          <li><b>截图搜题</b>：点浏览器工具栏上的图标，或按 <kbd>Alt</kbd>+<kbd>X</kbd>（备用 <kbd>Alt</kbd>+<kbd>S</kbd>），然后拖动鼠标框选题目。</li>
+          <li><b>隐藏面板</b>：<kbd>Alt</kbd>+<kbd>V</kbd> 一键收走面板，再按不会主动弹出。</li>
           <li><b>划词搜题</b>：选中题干文字 → 点浮出的气泡，或右键「用 AI 解答选中的题目」。</li>
           <li><b>连续追问</b>：在答题面板底部输入问题，<kbd>Enter</kbd> 发送，<kbd>Shift</kbd>+<kbd>Enter</kbd> 换行。</li>
           <li><b>备用快捷键</b>：<kbd>Alt</kbd>+<kbd>S</kbd> / <kbd>Alt</kbd>+<kbd>Q</kbd> / <kbd>Alt</kbd>+<kbd>X</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>；焦点在题目 iframe 里也能用。</li>

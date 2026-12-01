@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "AI 搜题助手 · 截屏 / 划词 / 大模型",
   "short_name": "AI 搜题",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "框选题目截图或划词选中题目，调用你自己的大模型 API 给出答案与解析，支持公式渲染、连续追问与历史记录；内置隐身模式，页面侧检测不到切屏与注入。",
   "minimum_chrome_version": "111",
   "permissions": [
@@ -31,7 +31,7 @@
     "service_worker": "background.js"
   },
   "action": {
-    "default_title": "AI 搜题：框选题目（Ctrl+Shift+X / Alt+S）",
+    "default_title": "AI 搜题：框选题目（Alt+X / Alt+S），Alt+V 隐藏面板",
     "default_icon": {
       "16": "icons/icon16.png",
       "32": "icons/icon32.png",
@@ -48,17 +48,24 @@
   "commands": {
     "capture-question": {
       "suggested_key": {
-        "default": "Ctrl+Shift+X",
-        "mac": "Command+Shift+X"
+        "default": "Alt+X",
+        "mac": "Alt+X"
       },
-      "description": "框选题目并解答"
+      "description": "框选题目并解答（两键）"
     },
     "capture-question-quick": {
       "suggested_key": {
         "default": "Alt+S",
         "mac": "Alt+S"
       },
-      "description": "快速框选题目（备用快捷键）"
+      "description": "快速框选题目（备用两键）"
+    },
+    "toggle-panel": {
+      "suggested_key": {
+        "default": "Alt+V",
+        "mac": "Alt+V"
+      },
+      "description": "隐藏 / 显示答题面板"
     }
   },
   "options_page": "options.html"

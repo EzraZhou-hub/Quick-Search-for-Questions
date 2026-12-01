@@ -28,7 +28,7 @@ function connect(url) {
     c.on(m => { if (m.method === 'Runtime.exceptionThrown') { const d = m.params.exceptionDetails; errors.push((d.exception && d.exception.description) || d.text); } });
 
     const info = JSON.parse((await c.send('Runtime.evaluate', { expression: 'JSON.stringify({w:innerWidth,h:innerHeight})', returnByValue: true })).result.value);
-    const panelW = 332, panelH = Math.min(info.h * 0.58, 470), panelTop = 64, left = info.w - 14 - panelW;
+    const panelW = 286, panelH = Math.min(info.h * 0.42, 330), panelTop = 56, left = info.w - 10 - panelW;
 
     // 0) 先按 Esc 取消自动弹出的框选状态
     await c.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
@@ -73,16 +73,16 @@ function connect(url) {
     console.log('[ok] 划词面板截图 ui-text.png');
 
     // 3) 历史抽屉（history 图标：面板右侧第 2 个）
-    await c.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: left + panelW - 97, y: panelTop + 20, button: 'left', buttons: 1, clickCount: 1 });
-    await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: left + panelW - 97, y: panelTop + 20, button: 'left', buttons: 0, clickCount: 1 });
+    await c.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: left + panelW - 85, y: panelTop + 17, button: 'left', buttons: 1, clickCount: 1 });
+    await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: left + panelW - 85, y: panelTop + 17, button: 'left', buttons: 0, clickCount: 1 });
     await sleep(900);
     const shotHis = await c.send('Page.captureScreenshot', { format: 'png', clip: { x: left, y: panelTop, width: panelW, height: panelH, scale: 2 } });
     fs.writeFileSync('D://tmp//ai-souti//ui-history2.png', Buffer.from(shotHis.data, 'base64'));
     console.log('[ok] 历史截图 ui-history2.png');
 
     // 4) 点第一条历史
-    await c.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: left + 200, y: panelTop + 120, button: 'left', buttons: 1, clickCount: 1 });
-    await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: left + 200, y: panelTop + 120, button: 'left', buttons: 0, clickCount: 1 });
+    await c.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: left + 165, y: panelTop + 96, button: 'left', buttons: 1, clickCount: 1 });
+    await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: left + 165, y: panelTop + 96, button: 'left', buttons: 0, clickCount: 1 });
     await sleep(800);
     const shotHisOpen = await c.send('Page.captureScreenshot', { format: 'png', clip: { x: left, y: panelTop, width: panelW, height: panelH, scale: 2 } });
     fs.writeFileSync('D://tmp//ai-souti//ui-history-open.png', Buffer.from(shotHisOpen.data, 'base64'));

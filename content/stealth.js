@@ -194,6 +194,23 @@
     });
   } catch (e) { /* ignore */ }
 
+  /* ---------------- 3.1 屏幕数量伪造 ---------------- */
+
+  // 副屏/虚拟屏方案要防一手：新版 Chrome 有 screen.isExtended 和 getScreenDetails()，
+  // 平台可以拿它判断「考生是不是接了第二块屏」。这里统一报成单屏。
+  try {
+    const screenProto = Object.getPrototypeOf(window.screen) || Screen.prototype;
+    fakeGetter(screenProto, 'isExtended', function () { return false; });
+  } catch (e) { /* ignore */ }
+
+  try {
+    if (typeof window.getScreenDetails === 'function') {
+      window.getScreenDetails = stamp(function getScreenDetails() {
+        return Promise.resolve({ screens: [window.screen], currentScreen: window.screen });
+      });
+    }
+  } catch (e) { /* ignore */ }
+
   /* ---------------- 4. MutationObserver 过滤 ---------------- */
 
   let StealthObserver = null;

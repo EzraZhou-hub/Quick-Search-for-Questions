@@ -30,7 +30,7 @@
 | 火山方舟 豆包 | `https://ark.cn-beijing.volces.com/api/v3` | 接入点 ID `ep-xxxx` | 需先在控制台创建推理接入点 |
 | 硅基流动 | `https://api.siliconflow.cn/v1` | `Qwen/Qwen2.5-VL-72B-Instruct` | 聚合平台 |
 | OpenAI | `https://api.openai.com/v1` | `gpt-4o-mini` | 需可直连网络 |
-| DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` | 官方接口不支持图片，仅划词可用 |
+| DeepSeek | `https://api.deepseek.com/v1` | `deepseek-flash` | 官方只认 `deepseek-flash` / `deepseek-v4-pro` 两个名字，填错会 400 |
 | 自定义 | 任意 OpenAI 兼容地址 | — | one-api / new-api / Ollama 等 |
 
 关键点：
@@ -43,8 +43,9 @@
 
 | 操作 | 方式 |
 | --- | --- |
-| 截图搜题 | 点工具栏图标，或按 `Ctrl+Shift+X` / `Alt+S`（Mac：`⌘+Shift+X` / `Option+S`），拖动框选题目 |
-| 重新截图 | 再按一次 `Alt+S`，或点面板标题栏最左侧的取景框图标 |
+| 截图搜题 | 点工具栏图标，或按 **`Alt+X`** / `Alt+S`（都是两键），拖动框选题目 |
+| 重新截图 | 再按一次 `Alt+X`，或点面板标题栏最左侧的取景框图标 |
+| 隐藏面板 | `Alt+V` 一键收走（再按不会主动弹出），或点标题栏的 `—` / `×` |
 | 划词搜题 | 选中题干 → 点浮出的「解答选中的题目」，或右键菜单 |
 | 连续追问 | 面板底部输入，`Enter` 发送，`Shift+Enter` 换行 |
 | 停止生成 | 生成过程中点右下角红色按钮 |
@@ -53,7 +54,7 @@
 | 移动 / 收起 | 拖动标题栏移动；`—` 收起为标题条 |
 | 关闭 | 右上角 `×` 或按 `Esc` |
 
-面板默认是紧凑浮窗：宽 332px，高 `min(58vh, 470px)`，右下角固定，尽量不挡住题目。字号、缩略图高度、按钮尺寸都随之收了一档，公式和表格仍然自适应换行/横滚。想再调大调小，改 `content/panel-css.js` 里 `.panel` 的 `width` / `height` 即可。
+面板默认是**迷你浮窗**：宽 286px，高 `min(42vh, 330px)`，右下角固定，尽量不挡住题目、也不显眼。正文 12px、缩略图上限 72px、按钮 23px，投影压得很淡；公式、表格仍自适应换行/横滚。想再调大调小，改 `content/panel-css.js` 里 `.panel` 的 `width` / `height` 即可；字号取 `.root` 的 `font-size`，正文取 `.md`。
 
 面板里可以拖动标题栏换位置，答案区自动跟随滚动；公式是原生 MathML，可直接选中复制。
 
@@ -80,7 +81,7 @@
 - **去特征**：宿主节点不再带 `data-ai-souti` 这类可被一行脚本搜到的属性，z-index 也不用 `2147483647`（那是杀插件脚本的第一条画像），并插在 `<html>` 的第一个子节点位置。
 - **不用模态框**：清空历史改为「再点一次」二次确认。`window.confirm/alert` 会让页面失焦并触发 `visibilitychange`，等于自己报一次切屏。
 - **Esc 不再 `preventDefault`**：考试系统常强制全屏，Esc 是浏览器退出全屏的通道，被扩展吃掉反而会触发 `fullscreenchange` 违规。
-- **快捷键组**：`Alt+S` / `Alt+Q` / `Alt+X` / `Ctrl+Shift+S`，并且注入到所有 iframe——题目在内嵌框架里时也能触发。
+- **快捷键组**：截图 `Alt+X` / `Alt+S` / `Alt+Q`，隐藏面板 `Alt+V`；全部注入到所有 iframe——题目在内嵌框架里时也能触发。
 - **跨域 iframe 划词**：iframe 内不建 UI，只把选中的文字和快捷键转发给顶层，顶层面板照常作答。
 
 开启方式：设置页 → **隐身模式** → 勾选 → 弹窗里选「允许」（需要「读取和更改所有网站的数据」权限）。
@@ -147,13 +148,13 @@ Key 无效或没有该模型权限。注意部分平台的 Key 区分「项目�
 Base URL 或模型名不对。火山方舟必须填**推理接入点 ID**（`ep-` 开头），不能直接填模型名。
 
 **提示没有返回内容**
-模型不支持图片输入（例如 DeepSeek 官方接口），或触发了内容过滤。换成表格里的视觉模型。
+模型不支持图片输入，或触发了内容过滤。换成表格里带「视觉 / 多模态」的模型（qwen-vl、glm-4v、gpt-4o、deepseek-flash 等）。
 
 **公式显示成原始 `$...$`**
 确认 Chrome 版本 ≥ 109（MathML Core）。老版本会降级为纯文本。
 
 **快捷键冲突**
-扩展注册了两个快捷键：`Ctrl+Shift+X`（Mac `⌘+Shift+X`）和 `Alt+S`（Mac `Option+S`）。其中任一被别的扩展或网页占用时，到 `chrome://extensions/shortcuts` 改成别的组合即可；也可以直接用工具栏图标或面板里的取景框按钮。
+扩展注册了三个快捷键：`Alt+X`（截图）、`Alt+S`（备用截图）、`Alt+V`（隐藏面板）。全部是两键组合，不需要三键。其中任一被别的扩展或网页占用时，到 `chrome://extensions/shortcuts` 改成别的组合即可；也可以直接用工具栏图标或面板里的取景框按钮。
 
 **追问越多越贵**
 追问会把题目图片一起重发，保证模型始终看得到原题。想省钱可以在追问时只发文字（当前版本固定带图）。
@@ -163,7 +164,7 @@ Base URL 或模型名不对。火山方舟必须填**推理接入点 ID**（`ep-
 ```bash
 node --check background.js          # 语法检查（其余文件同理）
 node dev/test-md.js                 # 渲染 Markdown + 公式，产出 dev/preview-render.html
-node dev/e2e-ui2.js                 # 无头 Chrome：框选→截图裁剪→流式渲染→追问→Alt+S 快捷键
+node dev/e2e-ui2.js                 # 无头 Chrome：框选→截图裁剪→流式渲染→追问→Alt+X / Alt+V 快捷键
 DARK=1 node dev/e2e-ui2.js          # 同上，强制暗色模式，检查配色
 node dev/e2e-ui3.js                 # 划词气泡、历史抽屉、历史详情
 node dev/e2e-stealth.js             # 隐身补丁：页面侧 / 原生探针双列对比，逐条断言

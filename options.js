@@ -59,11 +59,12 @@ const PRESETS = [
   },
   {
     id: 'deepseek',
-    name: 'DeepSeek · 纯文本（不支持截图）',
+    name: 'DeepSeek · 多模态（支持截图）',
     baseUrl: 'https://api.deepseek.com/v1',
-    model: 'deepseek-chat',
+    model: 'deepseek-flash',
+    legacyModels: ['deepseek-chat', 'deepseek-v4.1-flash'],
     keyUrl: 'https://platform.deepseek.com/api_keys',
-    hint: 'DeepSeek 官方接口暂不支持图片输入，仅适用于划词 / 文字搜题。'
+    hint: '官方可用的模型名只有两个：deepseek-flash（快）、deepseek-v4-pro（强）。填别的会直接 400。'
   },
   {
     id: 'custom',
@@ -199,6 +200,14 @@ async function init() {
   const providerId = detectProvider(current.baseUrl);
   els.provider.value = providerId;
   const preset = presetOf(providerId);
+
+  // 预设升级过模型名（如 deepseek-chat → deepseek-v4.1-flash）：
+  // 存储里如果还是旧预设的默认值，就自动跟上来，避免"下拉是新名字、模型名还是旧的"
+  let upgradedFrom = '';
+  if (preset.legacyModels && current.model && preset.legacyModels.indexOf(current.model) >= 0) {
+    upgradedFrom = current.model;
+    current.model = preset.model;
+  }
   els.baseUrl.value = current.baseUrl || preset.baseUrl;
   els.model.value = current.model || preset.model;
   els.apiKey.value = current.apiKey || '';
@@ -216,6 +225,15 @@ async function init() {
 
   validateBaseUrl();
   loadStealth();
+
+  if (upgradedFrom) {
+    try {
+      await chrome.storage.local.set({ settings: Object.assign({}, current) });
+      setStatus('模型名已自动升级：' + upgradedFrom + ' → ' + current.model, 'ok');
+    } catch (e) {
+      setStatus('模型名已升级为 ' + current.model + '，请点「保存设置」', 'ok');
+    }
+  }
 }
 
 /* ---------------- 隐身模式 ---------------- */
@@ -363,7 +381,7 @@ async function save() {
     }
     await chrome.storage.local.set({ settings: next });
     current = next;
-    setStatus('已保存 ✓ 回到题目页面，按 Ctrl+Shift+X 试试', 'ok');
+    setStatus('已保存 ✓ 回到题目页面，按 Alt+X 试试', 'ok');
   } catch (e) {
     setStatus('保存失败：' + e.message, 'err');
   } finally {

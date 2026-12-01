@@ -42,10 +42,10 @@ function connect(url) {
     await sleep(4200);
 
     // 面板区域放大截图，检查缩略图
-    const panelW = 332;
-    const panelH = Math.min(vp.h * 0.58, 470);
-    const panelTop = 64;
-    const left = vp.w - 14 - panelW;
+    const panelW = 286;
+    const panelH = Math.min(vp.h * 0.42, 330);
+    const panelTop = 56;
+    const left = vp.w - 10 - panelW;
     const clip = { x: left, y: panelTop, width: panelW, height: Math.min(panelH, 300), scale: 2 };
     const shot = await c.send('Page.captureScreenshot', { format: 'png', clip });
     fs.writeFileSync('D://tmp//ai-souti//ui-clip.png', Buffer.from(shot.data, 'base64'));
@@ -53,7 +53,7 @@ function connect(url) {
 
     // 追问：输入框在面板底部
     const tx = left + 150;
-    const ty = panelTop + panelH - 26;
+    const ty = panelTop + panelH - 22;
     await c.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: tx, y: ty, button: 'left', buttons: 1, clickCount: 1 });
     await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: tx, y: ty, button: 'left', buttons: 0, clickCount: 1 });
     await sleep(250);
@@ -73,8 +73,8 @@ function connect(url) {
     console.log('[ok] 追问截图 ui-followup.png');
 
     // 打开历史（标题栏第 2 个图标）
-    await c.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: left + panelW - 97, y: panelTop + 20, button: 'left', buttons: 1, clickCount: 1 });
-    await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: left + panelW - 97, y: panelTop + 20, button: 'left', buttons: 0, clickCount: 1 });
+    await c.send('Input.dispatchMouseEvent', { type: 'mousePressed', x: left + panelW - 85, y: panelTop + 17, button: 'left', buttons: 1, clickCount: 1 });
+    await c.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x: left + panelW - 85, y: panelTop + 17, button: 'left', buttons: 0, clickCount: 1 });
     await sleep(1200);
     const shot3 = await c.send('Page.captureScreenshot', { format: 'png', clip: { x: left, y: panelTop, width: panelW, height: panelH, scale: 2 } });
     fs.writeFileSync('D://tmp//ai-souti//ui-history.png', Buffer.from(shot3.data, 'base64'));
@@ -98,6 +98,23 @@ function connect(url) {
     await c.send('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
     await c.send('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 });
     await sleep(300);
+
+    // Alt+V：一键隐藏面板（用面板自己暴露的 isPanelOpen 判定，closed shadow 外层查不到）
+    await c.send('Runtime.evaluate', { expression: 'window.__AI_SOUTI__.askText("已知函数 f(x)=x²-4x+3，求最小值。")' });
+    await sleep(900);
+    const openBefore = await c.send('Runtime.evaluate', { expression: 'window.__AI_SOUTI__ && window.__AI_SOUTI__.isPanelOpen()', returnByValue: true });
+    console.log('[ok] Alt+V 前面板是否打开:', openBefore.result.value);
+    await c.send('Input.dispatchKeyEvent', {
+      type: 'keyDown', key: 'v', code: 'KeyV', modifiers: 1,
+      windowsVirtualKeyCode: 86, nativeVirtualKeyCode: 86
+    });
+    await c.send('Input.dispatchKeyEvent', {
+      type: 'keyUp', key: 'v', code: 'KeyV', modifiers: 1,
+      windowsVirtualKeyCode: 86, nativeVirtualKeyCode: 86
+    });
+    await sleep(400);
+    const openAfter = await c.send('Runtime.evaluate', { expression: 'window.__AI_SOUTI__ && window.__AI_SOUTI__.isPanelOpen()', returnByValue: true });
+    console.log(openAfter.result.value === false ? '[ok] Alt+V 隐藏面板生效' : '[fail] Alt+V 隐藏面板无效: ' + openAfter.result.value);
 
     console.log(errors.length ? '\n[!] 错误:\n  ' + errors.join('\n  ') : '\n[ok] 无运行时错误');
     c.close();

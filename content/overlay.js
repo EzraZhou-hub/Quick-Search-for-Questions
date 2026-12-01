@@ -135,7 +135,7 @@
         chip
       ),
       h('div', { class: 'acts' },
-        iconBtn('shot', '截图搜题（Alt+S）', ICONS.shot),
+        iconBtn('shot', '截图搜题（Alt+X）', ICONS.shot),
         iconBtn('history', '历史记录', ICONS.history),
         iconBtn('settings', '设置', ICONS.settings),
         iconBtn('min', '收起 / 展开', ICONS.min),
@@ -350,17 +350,44 @@
   }
 
   const HOTKEYS = new Set(['KeyS', 'KeyQ', 'KeyX']);
+  const HIDE_KEY = 'KeyV';
 
   /** 页内快捷键：浏览器级快捷键被别的扩展占用、或焦点在 iframe 里时的兜底 */
   function isHotkey(e) {
     if (!e || e.isComposing) return false;
     const code = e.code || '';
     if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) return HOTKEYS.has(code);
+    // 兼容老用户的 Ctrl+Shift+S / X
     if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) return code === 'KeyS' || code === 'KeyX';
     return false;
   }
 
+  /** Alt+V：一键藏起面板（再按不主动弹出，避免考试时误触） */
+  function isHideKey(e) {
+    return Boolean(e) && !e.isComposing && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.code === HIDE_KEY;
+  }
+
+  function togglePanel() {
+    if (!state.ui) {
+      toast('面板还没打开过，先截图或划词');
+      return;
+    }
+    if (state.ui.panel.hidden) {
+      // 已经藏起来了：只給个轻提示，不重新弹出（避免考试中误触暴露答案）
+      toast('面板已隐藏，按 Alt+X 可重新截图');
+      return;
+    }
+    closePanel();
+    toast('面板已隐藏', 1400);
+  }
+
   function onKeyDown(e) {
+    if (isHideKey(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      togglePanel();
+      return;
+    }
     if (isHotkey(e)) {
       e.preventDefault();
       e.stopPropagation();
@@ -957,10 +984,10 @@
   function showBubble(rect) {
     const el = state.ui.bubble;
     el.hidden = false;
-    const width = 172;
+    const width = 154;
     const left = Math.min(window.innerWidth - width - 8, Math.max(8, rect.right - 30));
-    let top = rect.bottom + 8;
-    if (top + 40 > window.innerHeight) top = Math.max(8, rect.top - 42);
+    let top = rect.bottom + 7;
+    if (top + 34 > window.innerHeight) top = Math.max(8, rect.top - 36);
     el.style.left = left + 'px';
     el.style.top = top + 'px';
   }
@@ -1096,10 +1123,16 @@
   window[KEY] = {
     startSelection,
     askText,
+    togglePanel,
+    isPanelOpen: () => Boolean(state.ui && !state.ui.panel.hidden),
     openSettings: () => send({ type: 'AI_SOUTI_OPEN_OPTIONS' })
   };
 
   function handleFrameForward(msg) {
+    if (msg.kind === 'hide') {
+      togglePanel();
+      return;
+    }
     if (msg.kind === 'hotkey') {
       startSelection();
       return;
@@ -1112,6 +1145,7 @@
   chrome.runtime.onMessage.addListener((msg) => {
     if (!msg) return;
     if (msg.type === 'AI_SOUTI_ASK_TEXT') askText(msg.text);
+    else if (msg.type === 'AI_SOUTI_TOGGLE_PANEL') togglePanel();
     else if (msg.type === 'AI_SOUTI_FRAME_FORWARD') handleFrameForward(msg);
   });
 
@@ -1126,6 +1160,12 @@
     let lastAt = 0;
 
     window.addEventListener('keydown', (e) => {
+      if (isHideKey(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        send({ type: 'AI_SOUTI_FRAME_EVENT', kind: 'hide' });
+        return;
+      }
       if (!isHotkey(e)) return;
       e.preventDefault();
       e.stopPropagation();

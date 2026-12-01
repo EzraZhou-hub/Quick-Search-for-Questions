@@ -209,7 +209,15 @@ async function startCapture(tab) {
 chrome.action.onClicked.addListener((tab) => startCapture(tab));
 
 chrome.commands.onCommand.addListener(async (command) => {
-  // Ctrl+Shift+X 与 Alt+S 都走同一条路径：注入页面脚本 → 进入框选
+  if (command === 'toggle-panel') {
+    // 隐藏/显示面板：只发给已经注入过的页面，没注入就什么都不做
+    const tab = await activeTab();
+    if (tab && tab.id) {
+      chrome.tabs.sendMessage(tab.id, { type: 'AI_SOUTI_TOGGLE_PANEL' }).catch(() => {});
+    }
+    return;
+  }
+  // Alt+X 与 Alt+S 走同一条路径：注入页面脚本 → 进入框选
   if (command !== 'capture-question' && command !== 'capture-question-quick') return;
   const tab = await activeTab();
   await startCapture(tab);
