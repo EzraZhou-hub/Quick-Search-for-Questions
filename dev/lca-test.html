@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>lca test</title>
+<style>body{font:15px system-ui;padding:20px} .e-ques{border:1px solid #e2e8f0;border-radius:8px;padding:12px;margin:10px 0}
+.e-opts label{display:block;padding:4px 0} button{margin:6px;padding:8px 14px}</style></head>
+<body>
+<h3>模拟考试页（容器 class 不含 question/item 等关键词）</h3>
+<div id="list"></div>
+<button id="next">下一题</button>
+<button id="submit">交卷</button>
+<script>
+window.__clicks = [];
+document.addEventListener('click', e => { const b = e.target.closest('button'); if (b) window.__clicks.push(b.id); }, true);
+
+const QS = [
+  { t: '1. 软件生命周期中，将需求转化为软件体系结构设计的阶段是？', o: ['可行性研究','需求分析','设计','维护'], a: 'C' },
+  { t: '2. 从软件工程概述的角度来看，软件工程的目标包括（ ）', o: ['提高软件质量','降低软件开发成本','缩短软件开发周期','提升软件可维护性'], a: 'A' },
+  { t: '3. 下列哪个不是面向对象的基本特征？', o: ['封装','继承','多态','编译'], a: 'D' },
+  { t: '4. UML 中表示对象间消息传递的图是？', o: ['类图','时序图','用例图','部署图'], a: 'B' }
+];
+const list = document.getElementById('list');
+QS.forEach((q, qi) => {
+  const d = document.createElement('div');
+  d.className = 'e-ques';
+  d.innerHTML = '<div class="e-title">' + q.t + '</div><div class="e-opts">' +
+    q.o.map((t, i) => '<label><input type="radio" name="q' + qi + '" value="' + 'ABCD'[i] + '"> ' + t + '</label>').join('') +
+    '</div>';
+  list.appendChild(d);
+});
+
+window.__answers = QS.map(q => ({ answer: [q.a], answerText: '' }));
+window.chrome = { runtime: {
+  connect() { const port = { _cb: null,
+    postMessage() { const a = window.__answers.shift() || { answer: ['A'], answerText: '' };
+      setTimeout(() => { if (port._cb) port._cb({ type: 'done', text: JSON.stringify(a) }); }, 6); },
+    onMessage: { addListener(fn) { port._cb = fn; } }, onDisconnect: { addListener() {} }, disconnect() {} };
+    return port; },
+  sendMessage: (m) => Promise.resolve({ ok: true, hasKey: true }),
+  onMessage: { addListener() {} },
+  storage: { local: { get: () => Promise.resolve({}), set: () => Promise.resolve() } }
+}};
+</script>
+<script src="../content/auto.js"></script>
+<script>
+window.addEventListener('load', async () => {
+  const rows = window.__aisAuto.dump();
+  const qs = window.__aisAuto.scan();
+  const detected = qs.map(q => ({ stem: q.stem.slice(0, 30), opts: q.options.length, mode: q.mode }));
+  const r = await window.__aisAuto.run({ how: 'dom', pace: [0, 0], signal: 'off', autoNext: false });
+  window.__result = { detected, solved: r.solved, failed: r.failed,
+    checked: [...document.querySelectorAll('input:checked')].map(i => i.name + '=' + i.value) };
+  document.title = 'DONE';
+});
+</script></body></html>

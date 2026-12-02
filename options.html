@@ -12,9 +12,9 @@
       <div class="logo">AI</div>
       <div class="hero-text">
         <h1>AI 搜题助手</h1>
-        <p>框选题目截图或选中文字，直接由你自己的大模型给出答案与解析。</p>
+        <p>框选题目截图或选中文字，直接给出答案（默认不写解析）。</p>
       </div>
-      <span class="badge">v1.2.1</span>
+      <span class="badge">v1.2.2</span>
     </header>
 
     <main>
@@ -85,12 +85,48 @@
         </label>
 
         <details class="advanced">
-          <summary>系统提示词（决定答案结构与语气）</summary>
+          <summary>系统提示词（默认「只给答案」，想要解析就改这里）</summary>
+          <p class="hint">默认提示词只要求给答案、不写解析与推导。需要讲解时，在这里加一句「答案后附简要解析」即可；恢复默认会把解析关掉。</p>
           <textarea id="systemPrompt" rows="12" spellcheck="false"></textarea>
           <div class="row end">
             <button id="resetPrompt" class="btn ghost" type="button">恢复默认</button>
           </div>
         </details>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>自动答题</h2>
+          <span class="tag">Alt+Y 开始 / Alt+U 停止</span>
+        </div>
+        <p class="hint">
+          流程只有三步：<b>读出页面上的题干与选项</b>（自动丢掉题号、分值、按钮文字、水印）→ <b>让模型直接作答</b> → <b>按答案回填选项</b>。
+          只输出答案，不产出解析。
+        </p>
+        <label class="check">
+          <input id="autoSearch" type="checkbox">
+          <span>作答时联网搜索（百炼 / 智谱支持，会慢一些）</span>
+        </label>
+        <label class="check">
+          <input id="autoBlurStop" type="checkbox">
+          <span>一失焦就立刻停手（强烈建议开着：DevTools 抢焦点也算一次切屏）</span>
+        </label>
+        <div class="field">
+          <div class="label-row">
+            <label for="autoBatch">每次提问的题数</label>
+            <span class="pill" id="autoBatchVal">6</span>
+          </div>
+          <input id="autoBatch" type="range" min="1" max="20" step="1">
+          <p class="hint">一次多问几题更省时间；题目很长时调小，避免模型输出被截断。</p>
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label for="autoConfidence">置信度下限</label>
+            <span class="pill" id="autoConfidenceVal">0.35</span>
+          </div>
+          <input id="autoConfidence" type="range" min="0.1" max="0.9" step="0.05">
+          <p class="hint">低于这个值就跳过该题，留给你人工确认。</p>
+        </div>
       </section>
 
       <section class="card">
@@ -117,6 +153,7 @@
         <ul class="tips">
           <li><b>截图搜题</b>：点浏览器工具栏上的图标，或按 <kbd>Alt</kbd>+<kbd>X</kbd>（备用 <kbd>Alt</kbd>+<kbd>S</kbd>），然后拖动鼠标框选题目。</li>
           <li><b>隐藏面板</b>：<kbd>Alt</kbd>+<kbd>V</kbd> 一键收走面板，再按不会主动弹出。</li>
+          <li><b>自动答题</b>：<kbd>Alt</kbd>+<kbd>Y</kbd> 开始（先确认考试页在前台、隐身模式已开），<kbd>Alt</kbd>+<kbd>U</kbd> 停止；中途一失焦就自动停手。</li>
           <li><b>划词搜题</b>：选中题干文字 → 点浮出的气泡，或右键「用 AI 解答选中的题目」。</li>
           <li><b>连续追问</b>：在答题面板底部输入问题，<kbd>Enter</kbd> 发送，<kbd>Shift</kbd>+<kbd>Enter</kbd> 换行。</li>
           <li><b>备用快捷键</b>：<kbd>Alt</kbd>+<kbd>S</kbd> / <kbd>Alt</kbd>+<kbd>Q</kbd> / <kbd>Alt</kbd>+<kbd>X</kbd> / <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd>；焦点在题目 iframe 里也能用。</li>

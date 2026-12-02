@@ -1,0 +1,23 @@
+import fs from 'node:fs';
+import { Cdp, PORT } from './tools/cdp.mjs';
+const j = async (p) => (await fetch('http://127.0.0.1:' + PORT + p)).json();
+const ver = await j('/json/version');
+const b = await Cdp.open(ver.webSocketDebuggerUrl);
+const mockUrl = 'file:///' + process.cwd().replace(/\\/g, '/') + '/mock/exam.html';
+const { targetId } = await b.send('Target.createTarget', { url: mockUrl, background: true });
+b.close();
+await new Promise(r => setTimeout(r, 300));
+const t = (await j('/json/list')).find(x => x.id === targetId);
+const c = await Cdp.open(t.webSocketDebuggerUrl);
+await c.harden();                       // 立刻接管焦点仿真，再等计时器跑
+await new Promise(r => setTimeout(r, 4000));
+const s1 = await c.eval('({hidden:document.hidden,vis:document.visibilityState,focus:document.hasFocus(),ev:JSON.parse(JSON.stringify(window.__ev||{}))})');
+await c.eval('globalThis.__OPS__=' + JSON.stringify([{ index: 1, type: 'radio' }, { index: 6, type: 'radio' }, { index: 13, type: 'text', value: 'x' }]));
+const log = await c.eval(fs.readFileSync(new URL('./tools/page/apply.js', import.meta.url), 'utf8'));
+await new Promise(r => setTimeout(r, 2000));
+const s2 = await c.eval('({hidden:document.hidden,vis:document.visibilityState,focus:document.hasFocus(),ev:JSON.parse(JSON.stringify(window.__ev||{}))})');
+console.log('接管4秒后:', JSON.stringify(s1));
+console.log('写入答案后2秒:', JSON.stringify(s2));
+console.log('写入ok:', JSON.stringify(log.map(x => x.ok)));
+c.close();
+await fetch('http://127.0.0.1:' + PORT + '/json/close/' + targetId).catch(() => {});

@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>hostile exam - 自校准测试</title>
+<style>
+  body { font: 14px/1.7 system-ui, "Microsoft YaHei"; margin: 24px; max-width: 760px; }
+  .sec { border: 1px solid #d8dde5; border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }
+  .s > div { padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+  .s > div:hover { background: #f2f5fa; }
+  .s > div.selected { background: #dbeafe; outline: 1px solid #60a5fa; }
+  table td { padding: 4px 10px; border: 1px solid #e2e8f0; cursor: pointer; }
+  table td.selected { background: #dbeafe; }
+  #bar { position: fixed; right: 16px; bottom: 16px; font: 12px monospace; background: #111; color: #0f0; padding: 8px 10px; border-radius: 6px; white-space: pre; }
+</style>
+</head>
+<body>
+<h2>对抗数据集（无 input 元素）</h2>
+
+<div class="sec qbox">
+  <p class="s-hd">1. 1 公里等于多少米？</p>
+  <div class="s">
+    <div>A. 100</div>
+    <div>B. 500</div>
+    <div>C. 1000</div>
+    <div>D. 10000</div>
+  </div>
+</div>
+
+<div class="sec">
+  <p class="s-hd">2. 水的沸点在标准大气压下约为？（ARIA 组件）</p>
+  <div role="radiogroup" id="g2">
+    <div role="radio" aria-checked="false" tabindex="0">A. 50℃</div>
+    <div role="radio" aria-checked="false" tabindex="0">B. 100℃</div>
+    <div role="radio" aria-checked="false" tabindex="0">C. 200℃</div>
+  </div>
+</div>
+
+<div class="sec">
+  <p class="s-hd">3. 下列哪个是哺乳动物？</p>
+  <table>
+    <tr><td>A. 鲨鱼</td></tr>
+    <tr><td>B. 海豚</td></tr>
+    <tr><td>C. 鳄鱼</td></tr>
+  </table>
+</div>
+
+<div class="sec qbox">
+  <p class="s-hd">4. 填空：一年有 ______ 个月。</p>
+  <input type="text" placeholder="输入答案">
+</div>
+
+<div id="bar">waiting</div>
+
+<script>
+  window.__answers = [
+    { answer: ['C'], answerText: '' },
+    { answer: ['B'], answerText: '' },
+    { answer: ['B'], answerText: '' },
+    { answer: [], answerText: '12' }
+  ];
+  // 顺序：Q1 公里 / Q2 沸点 / Q3 表格 / Q4 填空
+  window.chrome = {
+    runtime: {
+      connect() {
+        const port = {
+          _cb: null,
+          postMessage(msg) {
+            const text = String((msg && msg.text) || '');
+            const marker = '题目（JSON 数组，i 是题号）：\n';
+            const start = text.indexOf(marker);
+            const end = text.indexOf('\n\n逐题作答', start);
+            let items = [];
+            if (start >= 0 && end > start) {
+              try { items = JSON.parse(text.slice(start + marker.length, end)); } catch (e) { items = []; }
+            }
+            if (!items.length) items = [{ i: 1 }];
+            const answers = items.map((it, k) => {
+              const a = window.__answers.shift() || { answer: ['A'], answerText: '' };
+              return Object.assign({ i: it.i != null ? it.i : k + 1 }, a);
+            });
+            setTimeout(() => { if (port._cb) port._cb({ type: 'done', text: JSON.stringify({ answers }) }); }, 10);
+          },
+          onMessage: { addListener(fn) { port._cb = fn; } },
+          onDisconnect: { addListener() {} },
+          disconnect() {}
+        };
+        return port;
+      },
+      sendMessage: () => Promise.resolve({ ok: false, error: 'no native in selftest' }),
+      storage: { local: { get: () => Promise.resolve({}), set: () => Promise.resolve() } }
+    }
+  };
+  document.addEventListener('click', (e) => {
+    const t = e.target.closest('.s > div, td, [role=radio]');
+    if (!t) return;
+    const grp = t.closest('[role=radiogroup]');
+    if (grp) {
+      [...grp.children].forEach((x) => x.setAttribute('aria-checked', 'false'));
+      t.setAttribute('aria-checked', 'true');
+      return;
+    }
+    const parent = t.parentElement;
+    if (parent && (parent.classList.contains('s') || parent.tagName === 'TR')) {
+      const row = t.tagName === 'TD' ? t : t;
+      if (row.tagName === 'TD') { parent.parentElement.querySelectorAll('td').forEach((x) => x.classList.remove('selected')); }
+      else { [...parent.children].forEach((x) => x.classList.remove('selected')); }
+      row.classList.add('selected');
+    }
+  });
+</script>
+<script src="../content/auto.js"></script>
+<script>
+  window.addEventListener('load', async () => {
+    const bar = document.getElementById('bar');
+    bar.textContent = 'calibrating...';
+    const plan = await window.__aisAuto.calibrate();
+    const rows = window.__aisAuto.scan();
+    const r = await window.__aisAuto.run({ how: 'dom', pace: [0.1, 0.2], autoNext: false });
+    const picked = [...document.querySelectorAll('.selected')].map((x) => x.textContent.trim().slice(0, 12));
+    const aria = [...document.querySelectorAll('[role=radio][aria-checked=true]')].map((x) => x.textContent.trim().slice(0, 12));
+    const ta = document.querySelector('input[type=text]').value;
+    window.__result = {
+      plan, rows: rows.map((q) => ({ stem: q.stem, mode: q.mode, opts: q.options.map((o) => o.letter + ':' + o.text) })),
+      run: r, picked, aria, ta
+    };
+    bar.textContent = 'plan: ' + plan.rule + ' (score ' + plan.score + ')\nsolved ' + r.solved + ' failed ' + r.failed.length + '\npicked: ' + picked.join(' | ') + '\naria: ' + aria.join(' | ') + '\ntext: ' + ta;
+    document.title = 'DONE';
+  });
+</script>
+</body>
+</html>

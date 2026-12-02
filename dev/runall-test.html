@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>runall test</title>
+<style>body{font:15px system-ui;padding:16px} .e-ques{border:1px solid #e2e8f0;border-radius:8px;padding:12px;margin:12px 0}
+.e-opts label{display:block;padding:3px 0} button{margin:3px;padding:6px 10px} .hidden{display:none}</style></head>
+<body>
+<div id="list"></div>
+<div id="card"></div>
+<button id="submit">提交作答</button>
+<script>
+window.__clicks = [];
+document.addEventListener('click', e => { const b = e.target.closest('button'); if (b) window.__clicks.push(b.id || b.textContent.trim().slice(0,4)); }, true);
+
+const QS = [];
+for (let i = 1; i <= 9; i++) QS.push({ t: i + '. 第 ' + i + ' 题：关于软件工程下列说法正确的是？', o: ['甲','乙','丙','丁'], a: 'ABCD'[(i-1)%4] });
+const list = document.getElementById('list');
+QS.forEach((q, qi) => {
+  const d = document.createElement('div');
+  d.className = 'e-ques' + (qi >= 3 ? ' hidden' : '');   // 后 6 题被隐藏（模拟分页但已渲染）
+  d.innerHTML = '<div class="e-title">' + q.t + '</div><div class="e-opts">' +
+    q.o.map((t, i) => '<label><input type="radio" name="q' + qi + '" value="' + 'ABCD'[i] + '"> ' + t + '</label>').join('') + '</div>';
+  list.appendChild(d);
+});
+const card = document.getElementById('card');
+for (let i = 1; i <= 9; i++) { const b = document.createElement('button'); b.id = 'card' + i; b.textContent = String(i).padStart(2,'0'); card.appendChild(b); }
+
+window.__answers = QS.map(q => ({ answer: [q.a], answerText: '' }));
+window.chrome = { runtime: {
+  connect() { const port = { _cb: null,
+    postMessage() { const a = window.__answers.shift() || { answer: ['A'], answerText: '' };
+      setTimeout(() => { if (port._cb) port._cb({ type: 'done', text: JSON.stringify(a) }); }, 5); },
+    onMessage: { addListener(fn) { port._cb = fn; } }, onDisconnect: { addListener() {} }, disconnect() {} };
+    return port; },
+  sendMessage: () => Promise.resolve({ ok: true, hasKey: true }),
+  onMessage: { addListener() {} },
+  storage: { local: { get: () => Promise.resolve({}), set: () => Promise.resolve() } }
+}};
+</script>
+<script src="../content/auto.js"></script>
+<script>
+window.addEventListener('load', async () => {
+  const visible = window.__aisAuto.scan().length;
+  window.__aisAuto.state.includeHidden = true;
+  const all = window.__aisAuto.scan().length;
+  window.__aisAuto.state.includeHidden = false;
+  const r = await window.__aisAuto.runAll({ includeHidden: true, pace: [0, 0] });
+  window.__result = {
+    visibleAtStart: visible,
+    allInDom: all,
+    solved: r.solved, failed: r.failed, untouchedInputs: r.untouchedInputs,
+    checked: [...document.querySelectorAll('input:checked')].length,
+    clicks: window.__clicks.slice()
+  };
+  document.title = 'DONE';
+});
+</script></body></html>

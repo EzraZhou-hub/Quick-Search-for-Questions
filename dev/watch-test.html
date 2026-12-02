@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>watch test</title>
+<style>body{font:15px system-ui;padding:16px} .e-ques{border:1px solid #e2e8f0;border-radius:8px;padding:12px;margin:12px 0}
+.e-opts label{display:block;padding:3px 0} button{margin:6px;padding:8px 14px}</style></head>
+<body>
+<h3 id="hdr">第 1 屏</h3>
+<div id="list"></div>
+<button id="next">下一题</button>
+<script>
+window.__clicks = [];
+document.addEventListener('click', e => { const b = e.target.closest('button'); if (b) window.__clicks.push(b.id); }, true);
+
+const PAGES = [
+  [ { t: '1. 第一屏第 1 题：软件工程三要素是？', o: ['方法/工具/过程','硬件/软件/网络','需求/设计/测试','人员/资金/时间'], a: 'A' },
+    { t: '2. 第一屏第 2 题：需求分析阶段的产物是？', o: ['源代码','需求规格说明书','测试报告','用户手册'], a: 'B' } ],
+  [ { t: '3. 第二屏第 1 题：耦合度越低说明？', o: ['模块独立性越差','模块独立性越好','性能越高','代码越多'], a: 'B' } ],
+  [ { t: '4. 第三屏第 1 题：单元测试的对象是？', o: ['整个系统','模块','数据库','网络'], a: 'B' },
+    { t: '5. 第三屏第 2 题：白盒测试依据是？', o: ['需求文档','内部逻辑结构','用户反馈','性能指标'], a: 'B' } ]
+];
+let pi = 0;
+function render() {
+  document.getElementById('hdr').textContent = '第 ' + (pi + 1) + ' 屏';
+  const list = document.getElementById('list');
+  list.innerHTML = '';
+  PAGES[pi].forEach((q, qi) => {
+    const d = document.createElement('div');
+    d.className = 'e-ques';
+    d.innerHTML = '<div class="e-title">' + q.t + '</div><div class="e-opts">' +
+      q.o.map((t, i) => '<label><input type="radio" name="p' + pi + 'q' + qi + '" value="' + 'ABCD'[i] + '"> ' + t + '</label>').join('') + '</div>';
+    list.appendChild(d);
+  });
+}
+document.getElementById('next').addEventListener('click', () => { if (pi < PAGES.length - 1) { pi++; render(); } });
+render();
+
+window.__answers = [];
+PAGES.forEach(p => p.forEach(q => window.__answers.push({ answer: [q.a], answerText: '' })));
+window.chrome = { runtime: {
+  connect() { const port = { _cb: null,
+    postMessage() { const a = window.__answers.shift() || { answer: ['A'], answerText: '' };
+      setTimeout(() => { if (port._cb) port._cb({ type: 'done', text: JSON.stringify(a) }); }, 5); },
+    onMessage: { addListener(fn) { port._cb = fn; } }, onDisconnect: { addListener() {} }, disconnect() {} };
+    return port; },
+  sendMessage: () => Promise.resolve({ ok: true, hasKey: true }),
+  onMessage: { addListener() {} },
+  storage: { local: { get: () => Promise.resolve({}), set: () => Promise.resolve() } }
+}};
+</script>
+<script src="../content/auto.js"></script>
+<script>
+window.__snap = () => ({
+  hdr: document.getElementById('hdr').textContent,
+  checked: [...document.querySelectorAll('input:checked')].map(i => i.name + '=' + i.value),
+  clicks: window.__clicks.slice()
+});
+</script></body></html>

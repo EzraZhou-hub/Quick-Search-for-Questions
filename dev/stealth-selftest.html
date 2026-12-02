@@ -121,7 +121,10 @@
       records.forEach(function (r) {
         for (var i = 0; i < r.addedNodes.length; i += 1) {
           var node = r.addedNodes[i];
-          if (node.nodeType === 1 && node.hasAttribute && node.hasAttribute('data-aq')) counts[key] += 1;
+          if (node.nodeType !== 1) continue;
+          // 只统计"扩展注入的节点"：不再靠 data-aq（补丁会摘掉属性），改用节点引用
+          if (node === window.__probeNode) { counts[key] += 1; continue; }
+          if (window.__aqHosts && window.__aqHosts.indexOf(node) >= 0) counts[key] += 1;
         }
       });
     });
@@ -201,6 +204,7 @@
     var host = document.createElement('div');
     host.setAttribute('data-aq', '');
     host.style.cssText = 'position:fixed;right:12px;top:12px;width:120px;height:60px;z-index:2147483000;background:#1a2029;border:1px solid #2f3846;border-radius:8px;';
+    window.__aqHosts = (window.__aqHosts || []).concat(host);
     document.documentElement.insertBefore(host, document.documentElement.firstChild);
     setTimeout(function () { host.remove(); }, 1500);
   });
@@ -218,8 +222,8 @@
 
     function label(el) {
       if (!el) return 'null';
+      if (el === veil) return 'veil';
       var tag = el.tagName ? el.tagName.toLowerCase() : '?';
-      if (el.hasAttribute && el.hasAttribute('data-aq')) return tag + '[data-aq]';
       return tag + (el.id ? '#' + el.id : '');
     }
 

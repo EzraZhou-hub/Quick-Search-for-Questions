@@ -95,6 +95,8 @@
         id: 'mock-extension-id',
         lastError: null,
         sendMessage(msg, cb) {
+          cb = cb || function () {};
+          (window.__mockSent = window.__mockSent || []).push(msg);
           setTimeout(() => {
             if (msg.type === 'AI_SOUTI_CAPTURE') cb({ ok: true, dataUrl: SHOT });
             else if (msg.type === 'AI_SOUTI_GET_SETTINGS') cb({
@@ -108,13 +110,16 @@
           }, 25);
         },
         connect() { return makePort(); },
-        onMessage: { addListener() {} }
+        onMessage: { addListener(fn) { (window.__mockListeners = window.__mockListeners || []).push(fn); } }
       }
     };
     window.__mockHistory = () => history;
+    // 模拟 background 转发浏览器级命令（chrome.commands → AI_SOUTI_AUTO_CMD）
+    window.__mockSend = (m) => (window.__mockListeners || []).forEach((fn) => fn(m));
   </script>
   <script src="../content/md.js"></script>
   <script src="../content/panel-css.js"></script>
   <script src="../content/overlay.js"></script>
+  <script src="../content/auto.js"></script>
 </body>
 </html>

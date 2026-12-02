@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>many questions - 同 name 切题测试</title>
+<style>
+  body { font: 14px/1.7 system-ui, "Microsoft YaHei"; margin: 24px; max-width: 760px; }
+  .question-item { border: 1px solid #e2e8f0; border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; }
+  .q-head { color: #94a3b8; font-size: 12px; }
+  .q-stem { font-weight: 600; margin: 4px 0 8px; }
+  .q-option { display: block; padding: 3px 4px; cursor: pointer; }
+  .q-option:hover { background: #f2f5fa; }
+</style>
+</head>
+<body>
+<div id="list"></div>
+<script>
+  // 模拟：整卷 30 题一次渲染，所有选项共用同一个 name（考试系统常见写法）
+  var list = document.getElementById('list');
+  var html = '';
+  for (var i = 1; i <= 30; i++) {
+    html += '<div class="question-item">' +
+      '<div class="q-head"><span>' + i + '.</span> <span>单选题</span> <span>1分</span></div>' +
+      '<div class="q-stem">第 ' + i + ' 题：软件生命周期中，哪个阶段负责把需求转为体系结构设计？</div>' +
+      '<div class="q-options">' +
+      '<label class="q-option"><input type="radio" name="answer" value="A"><span> A. 可行性研究</span></label>' +
+      '<label class="q-option"><input type="radio" name="answer" value="B"><span> B. 需求分析</span></label>' +
+      '<label class="q-option"><input type="radio" name="answer" value="C"><span> C. 设计</span></label>' +
+      '<label class="q-option"><input type="radio" name="answer" value="D"><span> D. 维护</span></label>' +
+      '</div>' +
+      '<div class="q-foot">上一题 下一题 标记 纠错</div>' +
+      '</div>';
+  }
+  list.innerHTML = html;
+</script>
+<script src="../content/auto.js"></script>
+<script>
+  window.addEventListener('load', function () {
+    var A = window.__aisAuto;
+    window.__result = {
+      count: A.scan().length,
+      first: A.scan().slice(0, 2).map(function (q) {
+        return { stem: q.stem, opts: q.options.map(function (o) { return o.letter + ':' + o.text; }) };
+      }),
+      last: A.scan().slice(-1).map(function (q) {
+        return { stem: q.stem, opts: q.options.map(function (o) { return o.letter + ':' + o.text; }) };
+      })
+    };
+    document.title = 'DONE';
+  });
+</script>
+</body>
+</html>

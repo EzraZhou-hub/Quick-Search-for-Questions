@@ -46,11 +46,39 @@
     return fn;
   }
 
+  /** 已经认领的扩展节点：属性会被摘掉，靠这张表继续认得出来 */
+  const ours = new WeakSet();
+
+  /**
+   * 认领：把宿主上的 data-aq 摘掉并记进 WeakSet。
+   * 摘属性的原因很直接 —— 页面一行 `document.querySelectorAll('[data-aq]')`
+   * 就能把插件点出来；摘掉之后节点就是一个没有任何特征的空 div。
+   */
+  function adopt(node) {
+    if (!node || node.nodeType !== 1) return false;
+    try {
+      if (node.hasAttribute && node.hasAttribute(HOST_ATTR)) {
+        ours.add(node);
+        node.removeAttribute(HOST_ATTR);
+        return true;
+      }
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+
   function isOurs(node) {
     if (!node || node.nodeType !== 1) return false;
     try {
-      if (node.hasAttribute && node.hasAttribute(HOST_ATTR)) return true;
-      return typeof node.closest === 'function' && !!node.closest('[' + HOST_ATTR + ']');
+      let n = node;
+      while (n && n.nodeType === 1) {
+        if (ours.has(n)) return true;
+        if (n.hasAttribute && n.hasAttribute(HOST_ATTR)) { ours.add(n); n.removeAttribute(HOST_ATTR); return true; }
+        n = n.parentNode;
+      }
+      // 面板在 closed shadow 里：拿到 shadowRoot 的 host 再认一次
+      const root = node.getRootNode ? node.getRootNode() : null;
+      if (root && root.host) return isOurs(root.host);
+      return false;
     } catch (e) {
       return false;
     }
@@ -219,12 +247,14 @@
     rawObserverCtor = Raw;
     const touchesOurs = function (record) {
       if (!record) return false;
+      adopt(record.target);
       if (record.type === 'attributes') return isOurs(record.target);
       if (isOurs(record.target)) return true;
       const lists = [record.addedNodes, record.removedNodes];
       for (const list of lists) {
         if (!list) continue;
         for (let i = 0; i < list.length; i += 1) {
+          adopt(list[i]);
           if (isOurs(list[i])) return true;
         }
       }

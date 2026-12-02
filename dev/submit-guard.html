@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><title>submit-guard test</title>
+<style>body{font:15px system-ui;padding:20px} button{margin:6px;padding:8px 14px}</style></head>
+<body>
+<div class="question" id="q1">
+  <div class="q-title">1. 2 + 3 = ?</div>
+  <label><input type="radio" name="q1" value="A"> A. 4</label>
+  <label><input type="radio" name="q1" value="B"> B. 5</label>
+</div>
+<button id="next">下一题</button>
+<button id="submit1">交卷</button>
+<button id="submit2">提交试卷</button>
+<button id="submit3">完成考试</button>
+<button type="submit" id="submit4"></button>
+<button id="safe">查看答题卡</button>
+<div id="log"></div>
+<script>
+window.__clicked = [];
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('button');
+  if (b) window.__clicked.push(b.id);
+}, true);
+window.__answers = [{ answer: ['B'], answerText: '' }];
+window.chrome = { runtime: {
+  connect() { const port = { _cb: null,
+    postMessage() { const a = window.__answers.shift() || { answer: ['A'], answerText: '' };
+      setTimeout(() => { if (port._cb) port._cb({ type: 'done', text: JSON.stringify(a) }); }, 10); },
+    onMessage: { addListener(fn) { port._cb = fn; } }, onDisconnect: { addListener() {} }, disconnect() {} };
+    return port; },
+  sendMessage: () => Promise.resolve({ ok: true }),
+  onMessage: { addListener() {} },
+  storage: { local: { get: () => Promise.resolve({}), set: () => Promise.resolve() } }
+}};
+</script>
+<script src="../content/auto.js"></script>
+<script>
+window.addEventListener('load', async () => {
+  // 1) 逐个试探：这些"提交"按钮必须全部被判为提交类
+  const ids = ['submit1','submit2','submit3','submit4','next','safe'];
+  const verdict = {};
+  for (const id of ids) verdict[id] = __aisAuto.isSubmitControl(document.getElementById(id));
+
+  // 2) 用宽泛的正则逼它去找按钮，看会不会误点提交
+  __aisAuto.clickByText(/./);          // 能匹配一切文字
+  __aisAuto.clickByText(/交卷|提交|完成/);  // 直接点名提交词
+
+  // 3) 正常跑一遍自动答题（autoNext 默认 true → 只会点"下一题"）
+  const r = await __aisAuto.run({ how: 'dom', pace: [0, 0] });
+
+  window.__result = { verdict, clicked: window.__clicked, solved: r.solved, failed: r.failed };
+  document.title = 'DONE';
+});
+</script>
+</body></html>

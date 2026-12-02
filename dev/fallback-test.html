@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>fallback test</title>
+<style>body{font:15px system-ui;padding:20px}</style></head>
+<body>
+<div class="question"><div class="q-title">1. 1+1=?</div>
+  <label><input type="radio" name="q1" value="A"> A. 1</label>
+  <label><input type="radio" name="q1" value="B"> B. 2</label></div>
+<div class="question"><div class="q-title">2. 2+2=?</div>
+  <label><input type="radio" name="q2" value="A"> A. 4</label>
+  <label><input type="radio" name="q2" value="B"> B. 5</label></div>
+<script>
+window.__answers = [{ answer: ['B'], answerText: '' }, { answer: ['A'], answerText: '' }];
+window.chrome = { runtime: {
+  connect() { const port = { _cb: null,
+    postMessage() { const a = window.__answers.shift() || { answer: ['A'], answerText: '' };
+      setTimeout(() => { if (port._cb) port._cb({ type: 'done', text: JSON.stringify(a) }); }, 8); },
+    onMessage: { addListener(fn) { port._cb = fn; } }, onDisconnect: { addListener() {} }, disconnect() {} };
+    return port; },
+  sendMessage: (m) => Promise.resolve(m && m.type === 'AI_SOUTI_AUTO_NATIVE' ? { ok: false, error: '宿主未连接' } : { ok: true, hasKey: true }),
+  onMessage: { addListener() {} },
+  storage: { local: { get: () => Promise.resolve({}), set: () => Promise.resolve() } }
+}};
+</script>
+<script src="../content/auto.js"></script>
+<script>
+window.addEventListener('load', async () => {
+  const r = await window.__aisAuto.run({ how: 'native', pace: [0, 0], signal: 'off' });
+  window.__result = {
+    solved: r.solved, failed: r.failed,
+    how: window.__aisAuto.state.how,
+    nativeDown: window.__aisAuto.state.nativeDown,
+    checked: [...document.querySelectorAll('input:checked')].map(i => i.name + '=' + i.value)
+  };
+  document.title = 'DONE';
+});
+</script></body></html>

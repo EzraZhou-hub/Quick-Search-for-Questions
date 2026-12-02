@@ -2,14 +2,15 @@
   "manifest_version": 3,
   "name": "AI 搜题助手 · 截屏 / 划词 / 大模型",
   "short_name": "AI 搜题",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "框选题目截图或划词选中题目，调用你自己的大模型 API 给出答案与解析，支持公式渲染、连续追问与历史记录；内置隐身模式，页面侧检测不到切屏与注入。",
   "minimum_chrome_version": "111",
   "permissions": [
     "activeTab",
     "scripting",
     "storage",
-    "contextMenus"
+    "contextMenus",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "https://dashscope.aliyuncs.com/*",
@@ -51,14 +52,7 @@
         "default": "Alt+X",
         "mac": "Alt+X"
       },
-      "description": "框选题目并解答（两键）"
-    },
-    "capture-question-quick": {
-      "suggested_key": {
-        "default": "Alt+S",
-        "mac": "Alt+S"
-      },
-      "description": "快速框选题目（备用两键）"
+      "description": "框选题目并解答（截图 / 划词二选一）"
     },
     "toggle-panel": {
       "suggested_key": {
@@ -66,6 +60,20 @@
         "mac": "Alt+V"
       },
       "description": "隐藏 / 显示答题面板"
+    },
+    "auto-answer": {
+      "suggested_key": {
+        "default": "Alt+Y",
+        "mac": "Alt+Y"
+      },
+      "description": "开始自动答题（运行后自动收起面板）"
+    },
+    "auto-stop": {
+      "suggested_key": {
+        "default": "Alt+U",
+        "mac": "Alt+U"
+      },
+      "description": "停止自动答题"
     }
   },
   "options_page": "options.html"

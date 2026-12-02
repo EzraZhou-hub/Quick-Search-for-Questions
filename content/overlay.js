@@ -8,8 +8,8 @@
   const HOST_ATTR = 'data-aq'; // 与 content/stealth.js 共用，隐身补丁靠它认出自己的节点
 
   if (window[KEY]) {
-    // 第二次注入（换 frame / 重复点图标）：只在顶层重新进入框选，子框架绝不建 UI
-    try { if (!inSubFrame()) window[KEY].startSelection(); } catch (e) { /* ignore */ }
+    // 二次注入什么都不做。以前这里会直接进框选，结果"自动答题"命令一注入就弹出截图层。
+    // 现在框选一律由 background 显式发 AI_SOUTI_START_SELECT 触发。
     return;
   }
 
@@ -349,18 +349,9 @@
     window.addEventListener('keydown', onKeyDown, true);
   }
 
-  const HOTKEYS = new Set(['KeyS', 'KeyQ', 'KeyX']);
+  // 快捷键只保留一份，全部走 chrome.commands（Alt+X 截图 / Alt+V 面板 / Alt+Y 开跑 / Alt+U 停）。
+  // 这里只留 Alt+V —— 它需要"再按一次"的幂等语义，交给页面处理更自然。
   const HIDE_KEY = 'KeyV';
-
-  /** 页内快捷键：浏览器级快捷键被别的扩展占用、或焦点在 iframe 里时的兜底 */
-  function isHotkey(e) {
-    if (!e || e.isComposing) return false;
-    const code = e.code || '';
-    if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) return HOTKEYS.has(code);
-    // 兼容老用户的 Ctrl+Shift+S / X
-    if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey) return code === 'KeyS' || code === 'KeyX';
-    return false;
-  }
 
   /** Alt+V：一键藏起面板（再按不主动弹出，避免考试时误触） */
   function isHideKey(e) {
@@ -386,12 +377,6 @@
       e.preventDefault();
       e.stopPropagation();
       togglePanel();
-      return;
-    }
-    if (isHotkey(e)) {
-      e.preventDefault();
-      e.stopPropagation();
-      startSelection();
       return;
     }
     if (e.key !== 'Escape') return;
@@ -560,6 +545,17 @@
     state.ui.drawer.classList.remove('open');
     scheduleUnmount();
   }
+
+  // 供同扩展的其他内容脚本（自动答题引擎）调用：
+  // 跑自动答题时把面板整个收起来，屏幕上不留任何浮窗
+  try {
+    window.__aiSouti = {
+      show: function () { openPanel(); },
+      hide: function () { closePanel(); },
+      isOpen: function () { return !!(state.ui && state.ui.panel && !state.ui.panel.hidden); },
+      selecting: function () { return Boolean(state.selecting); }
+    };
+  } catch (e) { /* ignore */ }
 
   let unmountTimer = 0;
 
@@ -1145,6 +1141,7 @@
   chrome.runtime.onMessage.addListener((msg) => {
     if (!msg) return;
     if (msg.type === 'AI_SOUTI_ASK_TEXT') askText(msg.text);
+    else if (msg.type === 'AI_SOUTI_START_SELECT') startSelection();
     else if (msg.type === 'AI_SOUTI_TOGGLE_PANEL') togglePanel();
     else if (msg.type === 'AI_SOUTI_FRAME_FORWARD') handleFrameForward(msg);
   });
@@ -1166,10 +1163,7 @@
         send({ type: 'AI_SOUTI_FRAME_EVENT', kind: 'hide' });
         return;
       }
-      if (!isHotkey(e)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      send({ type: 'AI_SOUTI_FRAME_EVENT', kind: 'hotkey' });
+      // 框选由浏览器级命令触发，iframe 内不再重复捕获
     }, true);
 
     document.addEventListener('mouseup', () => {
@@ -1194,8 +1188,8 @@
     return;
   }
 
-  // 关键：这里不再 ensureUI()。等用户真正按下快捷键 / 点图标时才挂载节点，
-  // 页面在加载期和日常浏览期都看不到任何注入痕迹。
+  // 关键：这里不再 ensureUI()，也【不再自动进框选】。
+  // 以前注入即框选，导致"自动答题"命令注入时也弹出截图层。
+  // 现在框选一律由 background 注入后显式发 AI_SOUTI_START_SELECT 触发。
   loadSettings(true).catch(() => {});
-  startSelection();
 })();

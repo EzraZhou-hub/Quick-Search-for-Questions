@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>trace exam - 事件面统计</title>
+<style>
+  body { font: 14px/1.7 system-ui, "Microsoft YaHei"; margin: 24px; max-width: 760px; }
+  .q { border: 1px solid #d8dde5; border-radius: 8px; padding: 10px 12px; margin-bottom: 12px; }
+  .opt { padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+  .opt.selected { background: #dbeafe; }
+</style>
+</head>
+<body>
+
+<div class="q" id="q1">
+  <div class="stem">1. 2 + 2 = ?</div>
+  <label><input type="radio" name="q1" value="A"> A. 3</label>
+  <label><input type="radio" name="q1" value="B"> B. 4</label>
+</div>
+
+<div class="q" id="q2">
+  <div class="stem">2. 以下哪些是偶数？（多选）</div>
+  <label><input type="checkbox" name="q2" value="A"> A. 1</label>
+  <label><input type="checkbox" name="q2" value="B"> B. 2</label>
+</div>
+
+<div class="q" id="q3">
+  <div class="stem">3. 水的化学式是？</div>
+  <div class="opts">
+    <div class="opt">A. CO2</div>
+    <div class="opt">B. H2O</div>
+  </div>
+</div>
+
+<div class="q" id="q4">
+  <div class="stem">4. 填空：一年有 ______ 个月。</div>
+  <input type="text">
+</div>
+
+<div id="bar">waiting</div>
+
+<script>
+  // 统计页面实际收到的事件：类型 / 是否受信任
+  window.__trace = { counts: {}, synthetic: 0, trusted: 0 };
+  var TYPES = ['pointerover', 'mouseover', 'pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'input', 'change', 'focus', 'blur', 'keydown', 'touchstart'];
+  TYPES.forEach(function (t) {
+    document.addEventListener(t, function (e) {
+      window.__trace.counts[t] = (window.__trace.counts[t] || 0) + 1;
+      if (e.isTrusted) window.__trace.trusted += 1; else window.__trace.synthetic += 1;
+    }, true);
+  });
+
+  window.__answers = [
+    { answer: ['B'], answerText: '', confidence: 0.95 },
+    { answer: ['B'], answerText: '', confidence: 0.9 },
+    { answer: ['B'], answerText: '', confidence: 0.9 },
+    { answer: [], answerText: '12', confidence: 0.99 }
+  ];
+
+  window.chrome = {
+    runtime: {
+      connect() {
+        const port = {
+          _cb: null,
+          postMessage(msg) {
+            const text = String((msg && msg.text) || '');
+            const marker = '题目（JSON 数组，i 是题号）：\n';
+            const start = text.indexOf(marker);
+            const end = text.indexOf('\n\n逐题作答', start);
+            let items = [];
+            if (start >= 0 && end > start) {
+              try { items = JSON.parse(text.slice(start + marker.length, end)); } catch (e) { items = []; }
+            }
+            if (!items.length) items = [{ i: 1 }];
+            const answers = items.map((it, k) => {
+              const a = window.__answers.shift() || { answer: ['A'], answerText: '' };
+              return Object.assign({ i: it.i != null ? it.i : k + 1 }, a);
+            });
+            setTimeout(() => { if (port._cb) port._cb({ type: 'done', text: JSON.stringify({ answers }) }); }, 10);
+          },
+          onMessage: { addListener(fn) { port._cb = fn; } },
+          onDisconnect: { addListener() {} },
+          disconnect() {}
+        };
+        return port;
+      },
+      sendMessage: () => Promise.resolve({ ok: false, error: 'no runtime' }),
+      storage: { local: { get: () => Promise.resolve({}), set: () => Promise.resolve() } }
+    }
+  };
+
+  document.addEventListener('click', function (e) {
+    var t = e.target.closest && e.target.closest('.opt');
+    if (!t) return;
+    t.parentElement.querySelectorAll('.opt.selected').forEach(function (x) { x.classList.remove('selected'); });
+    t.classList.add('selected');
+  });
+</script>
+<script src="../content/auto.js"></script>
+<script>
+  window.addEventListener('load', async function () {
+    const r = await window.__aisAuto.runAll({ quiet: true, batchSize: 4 });
+    const checked = [...document.querySelectorAll('input:checked')].map((i) => i.name + '=' + i.value);
+    const picked = [...document.querySelectorAll('.opt.selected')].map((x) => x.textContent.trim());
+    window.__result = { run: r, trace: window.__trace, checked, picked, ta: document.querySelector('input[type=text]').value };
+    document.title = 'DONE';
+  });
+</script>
+</body>
+</html>

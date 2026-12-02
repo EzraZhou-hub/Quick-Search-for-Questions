@@ -1,0 +1,9 @@
+{
+  "description": "AI 搜题助手 - 真实鼠标键盘注入宿主 (UI control host)",
+  "allowed_origins": [
+    "chrome-extension://npacmbfobdeflfjojpmeifpleejhphen/"
+  ],
+  "name": "com.zhuyao.uictl",
+  "path": "D:\\zhou\\Desktop\\zhuyao\\11\\native\\uictl-host.bat",
+  "type": "stdio"
+}

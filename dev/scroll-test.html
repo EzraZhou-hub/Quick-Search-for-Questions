@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><title>scroll test</title>
+<style>body{font:15px system-ui;padding:16px} .e-ques{border:1px solid #e2e8f0;border-radius:8px;padding:12px;margin:14px 0}
+.e-opts label{display:block;padding:4px 0}</style></head>
+<body>
+<div id="list"></div>
+<script>
+const QS = [];
+for (let i = 1; i <= 8; i++) {
+  QS.push({ t: i + '. 题目 ' + i + '：下列选项中正确的是？', o: ['选项一','选项二','选项三','选项四'], a: 'ABCD'[(i - 1) % 4] });
+}
+const list = document.getElementById('list');
+QS.forEach((q, qi) => {
+  const d = document.createElement('div');
+  d.className = 'e-ques';
+  d.innerHTML = '<div class="e-title">' + q.t + '</div><div class="e-opts">' +
+    q.o.map((t, i) => '<label><input type="radio" name="q' + qi + '" value="' + 'ABCD'[i] + '"> ' + t + '</label>').join('') + '</div>';
+  list.appendChild(d);
+});
+window.__answers = QS.map(q => ({ answer: [q.a], answerText: '' }));
+window.chrome = { runtime: {
+  connect() { const port = { _cb: null,
+    postMessage() { const a = window.__answers.shift() || { answer: ['A'], answerText: '' };
+      setTimeout(() => { if (port._cb) port._cb({ type: 'done', text: JSON.stringify(a) }); }, 5); },
+    onMessage: { addListener(fn) { port._cb = fn; } }, onDisconnect: { addListener() {} }, disconnect() {} };
+    return port; },
+  sendMessage: () => Promise.resolve({ ok: true, hasKey: true }),
+  onMessage: { addListener() {} },
+  storage: { local: { get: () => Promise.resolve({}), set: () => Promise.resolve() } }
+}};
+</script>
+<script src="../content/auto.js"></script>
+<script>
+window.addEventListener('load', async () => {
+  const before = window.__aisAuto.scan().length;
+  const r = await window.__aisAuto.run({ how: 'dom', pace: [0, 0], signal: 'off', autoNext: false });
+  window.__result = {
+    visibleAtStart: before,
+    solved: r.solved, failed: r.failed, scrolls: window.__aisAuto.state.scrolls,
+    checked: [...document.querySelectorAll('input:checked')].length
+  };
+  document.title = 'DONE';
+});
+</script></body></html>

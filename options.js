@@ -77,6 +77,23 @@ const PRESETS = [
 ];
 
 const FALLBACK_PROMPT = [
+  '你是一位严谨的答题助手，服务对象是中国的大学生与中学生。用户会给你一张题目截图，或一段题目文字。',
+  '',
+  '默认只输出答案：不写解析、不写推导过程、不写思路、不写客套话，也不复述题目。',
+  '',
+  '按题型给答案：',
+  '- 选择题：先给字母，再跟选项内容，如 **B. 需求分析**；多选题按字母顺序给字母串，如 **AC. 提高质量、缩短周期**。',
+  '- 判断题：给 **正确** 或 **错误**（原选项写作对/错、T/F 时按原样）。',
+  '- 填空题：按空位顺序给结果，多个空用「｜」分隔。',
+  '- 计算题：只给最终结果，带单位。',
+  '- 简答 / 论述 / 编程题：直接给可提交的作答内容或完整代码（标注语言），不要写"解析""思路""依据"。',
+  '',
+  '看不清或条件不足：先用一行写「缺：……」，再按最合理的假设给答案。',
+  '数学公式用 LaTeX：行内 $...$，独立 $$...$$。'
+].join('\n');
+
+// v1.2.2 之前的默认提示词：存储里还是它的话，自动升级成上面的"只给答案"
+const LEGACY_PROMPT = [
   '你是一位严谨、专业的全学科答疑老师，服务对象是中国的大学生与中学生。用户会给你一张题目截图，或一段题目文字。',
   '',
   '回答要求：',
@@ -109,6 +126,12 @@ const els = {
   maxTokens: $('maxTokens'),
   stream: $('stream'),
   selectionBubble: $('selectionBubble'),
+  autoSearch: $('autoSearch'),
+  autoBlurStop: $('autoBlurStop'),
+  autoBatch: $('autoBatch'),
+  autoBatchVal: $('autoBatchVal'),
+  autoConfidence: $('autoConfidence'),
+  autoConfidenceVal: $('autoConfidenceVal'),
   systemPrompt: $('systemPrompt'),
   resetPrompt: $('resetPrompt'),
   stealth: $('stealth'),
@@ -127,6 +150,10 @@ let defaults = {
   maxTokens: 0,
   stream: true,
   selectionBubble: true,
+  autoSearch: false,
+  autoBlurStop: true,
+  autoBatch: 6,
+  autoConfidence: 0.35,
   systemPrompt: FALLBACK_PROMPT
 };
 
@@ -197,6 +224,13 @@ async function init() {
   current = Object.assign({}, defaults, stored, { systemPrompt: stored.systemPrompt || defaultPrompt });
   defaults.systemPrompt = defaultPrompt;
 
+  // 存储里还是旧默认提示词（带「## 解析」）→ 当成默认值，升级为"只给答案"
+  let promptUpgraded = false;
+  if (!current.systemPrompt || String(current.systemPrompt).trim() === LEGACY_PROMPT.trim()) {
+    current.systemPrompt = defaultPrompt;
+    promptUpgraded = true;
+  }
+
   const providerId = detectProvider(current.baseUrl);
   els.provider.value = providerId;
   const preset = presetOf(providerId);
@@ -221,6 +255,12 @@ async function init() {
   els.maxTokens.value = current.maxTokens ? String(current.maxTokens) : '';
   els.stream.checked = current.stream !== false;
   els.selectionBubble.checked = current.selectionBubble !== false;
+  els.autoSearch.checked = current.autoSearch === true;
+  els.autoBlurStop.checked = current.autoBlurStop !== false;
+  els.autoBatch.value = String(Math.min(20, Math.max(1, Number(current.autoBatch) || 6)));
+  els.autoBatchVal.textContent = els.autoBatch.value;
+  els.autoConfidence.value = String(current.autoConfidence == null ? 0.35 : Number(current.autoConfidence));
+  els.autoConfidenceVal.textContent = String(+(Number(els.autoConfidence.value).toFixed(2)));
   els.systemPrompt.value = current.systemPrompt;
 
   validateBaseUrl();
@@ -232,6 +272,15 @@ async function init() {
       setStatus('模型名已自动升级：' + upgradedFrom + ' → ' + current.model, 'ok');
     } catch (e) {
       setStatus('模型名已升级为 ' + current.model + '，请点「保存设置」', 'ok');
+    }
+  }
+
+  if (promptUpgraded) {
+    try {
+      await chrome.storage.local.set({ settings: Object.assign({}, current) });
+      if (!upgradedFrom) setStatus('默认提示词已切换为「只给答案」，想要解析可以在下方自定义', 'ok');
+    } catch (e) {
+      setStatus('默认提示词已切换为「只给答案」，请点「保存设置」生效', 'ok');
     }
   }
 }
@@ -328,6 +377,10 @@ function readForm() {
     maxTokens: Math.max(0, Number(els.maxTokens.value) || 0),
     stream: els.stream.checked,
     selectionBubble: els.selectionBubble.checked,
+    autoSearch: els.autoSearch.checked,
+    autoBlurStop: els.autoBlurStop.checked,
+    autoBatch: Math.min(20, Math.max(1, Math.round(Number(els.autoBatch.value) || 6))),
+    autoConfidence: Number(els.autoConfidence.value) || 0.35,
     systemPrompt: els.systemPrompt.value.trim() || defaults.systemPrompt
   };
 }
@@ -484,6 +537,14 @@ els.baseUrl.addEventListener('input', () => {
 
 els.temperature.addEventListener('input', () => {
   els.tempVal.textContent = String(+(Number(els.temperature.value).toFixed(2)));
+});
+
+els.autoBatch.addEventListener('input', () => {
+  els.autoBatchVal.textContent = String(els.autoBatch.value);
+});
+
+els.autoConfidence.addEventListener('input', () => {
+  els.autoConfidenceVal.textContent = String(+(Number(els.autoConfidence.value).toFixed(2)));
 });
 
 els.toggleKey.addEventListener('click', () => {

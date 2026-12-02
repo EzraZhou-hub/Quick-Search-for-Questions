@@ -10,8 +10,8 @@ const path = require('path');
 
 const ROOT = path.resolve(__dirname, '..');
 const CHROME = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
-const PORT = 9611;
-const CDP_PORT = 9547;
+const PORT = 15831;
+const CDP_PORT = 15671;
 const PROFILE = 'D:\\tmp\\ai-souti\\profile-stealth';
 const URL = 'http://127.0.0.1:' + PORT + '/dev/stealth-selftest.html?aqtest=1';
 
@@ -169,15 +169,30 @@ async function main() {
     check((await evaluate(c, 'window.__blurHits')) === 0, 'B8 window.onblur 属性写法同样收不到事件');
     check((await evaluate(c, 'typeof window.onblur')) === 'function', 'B9 window.onblur 读回来仍是原来那支函数');
 
-    await evaluate(c, "(function(){var h=document.createElement('div');h.setAttribute('data-aq','');document.documentElement.insertBefore(h,document.documentElement.firstChild);setTimeout(function(){h.remove();},400);})()");
+    await evaluate(c, "(function(){var h=document.createElement('div');h.setAttribute('data-aq','');window.__probeNode=h;document.documentElement.insertBefore(h,document.documentElement.firstChild);setTimeout(function(){h.remove();},400);})()");
     await sleep(700);
     const moRow = pick(await readTable(c), 'MutationObserver');
     check(moRow.seen === '0' && Number(moRow.real) >= 1, 'B10 MutationObserver 看不到注入节点', moRow.seen + ' / ' + moRow.real);
 
+    const attrLeft = await evaluate(c, [
+      '(function(){',
+      "  var h = document.createElement('div');",
+      "  h.setAttribute('data-aq','');",
+      '  document.documentElement.insertBefore(h, document.documentElement.firstChild);',
+      '  return new Promise(function (res) {',
+      '    setTimeout(function () {',
+      "      var n = document.querySelectorAll('[data-aq]').length;",
+      '      h.remove(); res(n);',
+      '    }, 80);',
+      '  });',
+      '})()'
+    ].join('\n'));
+    check(attrLeft === 0, 'B10b 宿主上的 data-aq 被摘掉，一行 querySelectorAll 搜不到', attrLeft);
+
     await evaluate(c, "document.getElementById('btn-hit').click()");
     await sleep(200);
     const hitRow = pick(await readTable(c), 'elementFromPoint');
-    check(hitRow.seen !== hitRow.real && hitRow.real.indexOf('data-aq') >= 0, 'B11 elementFromPoint 不返回遮罩层', hitRow.seen + ' / ' + hitRow.real);
+    check(hitRow.seen !== hitRow.real && String(hitRow.real).indexOf('veil') >= 0, 'B11 elementFromPoint 不返回遮罩层', hitRow.seen + ' / ' + hitRow.real);
 
     const active = await evaluate(c, [
       '(function(){',

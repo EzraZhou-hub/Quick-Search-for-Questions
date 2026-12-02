@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>noise exam - 清洗与作答测试</title>
+<style>
+  body { font: 14px/1.7 system-ui, "Microsoft YaHei"; margin: 24px; max-width: 820px; }
+  .exam-head { color: #64748b; font-size: 12px; }
+  .toolbar { margin: 10px 0; }
+  .toolbar button { margin-right: 8px; }
+  .q-box { border: 1px solid #d8dde5; border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }
+  .q-title { color: #94a3b8; font-size: 12px; }
+  .q-stem { font-weight: 600; margin: 4px 0 8px; }
+  .opt { padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+  .opt:hover { background: #f2f5fa; }
+  .opt.selected { background: #dbeafe; outline: 1px solid #60a5fa; }
+  .empty-opt { height: 10px; }
+  #bar { position: fixed; right: 16px; bottom: 16px; font: 12px monospace; background: #111; color: #0f0; padding: 8px 10px; border-radius: 6px; white-space: pre-wrap; max-width: 380px; }
+</style>
+</head>
+<body>
+
+<div class="exam-head">姓名：张三　学号：20230001　座位号：12　剩余时间 58:12</div>
+
+<div class="q-box" id="q1">
+  <div class="q-title">第 3 题 / 共 50 题（2 分）</div>
+  <div class="q-stem">下列哪一项是 HTTP 404 状态码的含义？</div>
+  <div class="opts">
+    <div class="opt">A. 服务器内部错误</div>
+    <div class="opt">B. 资源未找到</div>
+    <div class="opt">C. 请求方法不允许</div>
+  </div>
+</div>
+
+<div class="q-box" id="q2">
+  <div class="q-title">第 4 题 / 共 50 题（2 分）</div>
+  <div class="q-stem">TCP 三次握手中，第二次握手的标志位是？</div>
+  <label class="opt"><input type="radio" name="q2" value="A"> A. SYN</label>
+  <label class="opt"><input type="radio" name="q2" value="B"> B. SYN + ACK</label>
+  <label class="opt empty-opt"><input type="radio" name="q2" value="C"> </label>
+  <label class="opt"><input type="radio" name="q2" value="D"> D. ACK</label>
+</div>
+
+<div class="q-box" id="q3">
+  <div class="q-title">第 5 题 / 共 50 题（2 分）</div>
+  <div class="q-stem">判断题：HTTP 是无状态协议。</div>
+  <div class="opts">
+    <div class="opt">A. 正确</div>
+    <div class="opt">B. 错误</div>
+  </div>
+</div>
+
+<div class="q-box" id="q4">
+  <div class="q-title">第 6 题 / 共 50 题（2 分）</div>
+  <div class="q-stem">填空：HTTP 默认端口号是 ______。</div>
+  <input type="text" placeholder="请输入答案">
+</div>
+
+<div class="toolbar">
+  <button>上一题</button>
+  <button>下一题</button>
+  <button>答题卡</button>
+  <button>标记</button>
+  <button>交卷</button>
+</div>
+
+<div id="bar">waiting</div>
+
+<script>
+  window.__answers = [
+    { answer: ['B'], answerText: '', confidence: 0.95 },
+    { answer: ['B'], answerText: '', confidence: 0.92 },
+    { answer: ['A'], answerText: '', confidence: 0.9 },
+    { answer: [], answerText: '80', confidence: 0.99 }
+  ];
+  window.chrome = {
+    runtime: {
+      connect() {
+        const port = {
+          _cb: null,
+          postMessage(msg) {
+            const text = String((msg && msg.text) || '');
+            const marker = '题目（JSON 数组，i 是题号）：\n';
+            const start = text.indexOf(marker);
+            const end = text.indexOf('\n\n逐题作答', start);
+            let items = [];
+            if (start >= 0 && end > start) {
+              try { items = JSON.parse(text.slice(start + marker.length, end)); } catch (e) { items = []; }
+            }
+            if (!items.length) items = [{ i: 1 }];
+            const answers = items.map((it, k) => {
+              const a = window.__answers.shift() || { answer: ['A'], answerText: '' };
+              return Object.assign({ i: it.i != null ? it.i : k + 1 }, a);
+            });
+            setTimeout(() => { if (port._cb) port._cb({ type: 'done', text: JSON.stringify({ answers }) }); }, 10);
+          },
+          onMessage: { addListener(fn) { port._cb = fn; } },
+          onDisconnect: { addListener() {} },
+          disconnect() {}
+        };
+        return port;
+      },
+      sendMessage: () => Promise.resolve({ ok: false, error: 'no runtime in noise test' }),
+      storage: { local: { get: () => Promise.resolve({}), set: () => Promise.resolve() } }
+    }
+  };
+  document.addEventListener('click', (e) => {
+    const t = e.target.closest && e.target.closest('.opt');
+    if (!t) return;
+    const box = t.closest('.q-box');
+    if (!box) return;
+    box.querySelectorAll('.opt.selected').forEach((x) => x.classList.remove('selected'));
+    t.classList.add('selected');
+  });
+</script>
+<script src="../content/auto.js"></script>
+<script>
+  window.addEventListener('load', async () => {
+    const bar = document.getElementById('bar');
+    const rows = window.__aisAuto.scan();
+    const r = await window.__aisAuto.run({ how: 'dom', pace: [0.05, 0.1], autoNext: false });
+    const picked = [...document.querySelectorAll('.opt.selected')].map((x) => x.textContent.trim());
+    const checked = [...document.querySelectorAll('input:checked')].map((i) => i.name + '=' + i.value);
+    const ta = document.querySelector('input[type=text]').value;
+    window.__result = {
+      rows: rows.map((q) => ({ stem: q.stem, mode: q.mode, opts: q.options.map((o) => o.letter + ':' + o.text) })),
+      run: r, picked, checked, ta
+    };
+    bar.textContent = 'rows ' + rows.length + ' / solved ' + r.solved + ' / failed ' + r.failed.length +
+      '\npicked: ' + picked.join(' | ') + '\nchecked: ' + checked.join(' ') + '\ntext: ' + ta +
+      '\nfocus: ' + JSON.stringify(r.focus);
+    document.title = 'DONE';
+  });
+</script>
+</body>
+</html>

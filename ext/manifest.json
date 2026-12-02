@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Local Bridge 9444",
+  "version": "1.0.0",
+  "description": "本地调试桥：把当前标签页的调试通道转发给本机脚本",
+  "permissions": [
+    "debugger",
+    "tabs",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "bridge.js"
+  }
+}
