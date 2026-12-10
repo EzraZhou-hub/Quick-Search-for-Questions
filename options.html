@@ -100,8 +100,8 @@
           <span class="tag">Alt+Y 开始 / Alt+U 停止</span>
         </div>
         <p class="hint">
-          流程只有三步：<b>读出页面上的题干与选项</b>（自动丢掉题号、分值、按钮文字、水印）→ <b>让模型直接作答</b> → <b>按答案回填选项</b>。
-          只输出答案，不产出解析。
+          模型只负责<b>想答案</b>，落点交给页面自己：识别题干与选项（自动丢掉题号、分值、按钮文字、水印）→ 让模型回语义答案（字母 / 文本）→
+          按 DOM 定位选项并回读校验。整卷一次渲染的页面会直接答完整卷，不需要逐题翻页。
         </p>
         <label class="check">
           <input id="autoSearch" type="checkbox">
@@ -109,7 +109,15 @@
         </label>
         <label class="check">
           <input id="autoBlurStop" type="checkbox">
-          <span>一失焦就立刻停手（强烈建议开着：DevTools 抢焦点也算一次切屏）</span>
+          <span>严格模式：一失焦就停手（默认关。开着时点一下 DevTools 就会停，等于没法调试）</span>
+        </label>
+        <label class="check">
+          <input id="autoAdvance" type="checkbox">
+          <span>允许自动翻页（答题卡 / 「下一题」/ 答完自动跳；一题一面必须开。整卷已渲染的页面不会点任何按钮）</span>
+        </label>
+        <label class="check">
+          <input id="autoGui" type="checkbox">
+          <span>允许单题升级到真实鼠标（DOM 点不动 / canvas 题；需要装原生宿主）</span>
         </label>
         <div class="field">
           <div class="label-row">
@@ -122,10 +130,17 @@
         <div class="field">
           <div class="label-row">
             <label for="autoConfidence">置信度下限</label>
-            <span class="pill" id="autoConfidenceVal">0.35</span>
+            <span class="pill" id="autoConfidenceVal">0</span>
           </div>
-          <input id="autoConfidence" type="range" min="0.1" max="0.9" step="0.05">
-          <p class="hint">低于这个值就跳过该题，留给你人工确认。</p>
+          <input id="autoConfidence" type="range" min="0" max="0.9" step="0.05">
+          <p class="hint">低于这个值就跳过该题。默认 0 = 照答：选择题空着和答错得分一样，跳过纯亏。</p>
+        </div>
+        <div class="field">
+          <div class="label-row">
+            <label>最近一次自动答题</label>
+            <button id="refreshReport" class="btn ghost" type="button">刷新</button>
+          </div>
+          <pre id="autoReportBox" class="mono-box">还没有记录。去考试页按 Alt+Y 跑一次，再回来点「刷新」。</pre>
         </div>
       </section>
 

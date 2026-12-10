@@ -52,9 +52,12 @@ const DEFAULT_SETTINGS = {
   stream: true,
   selectionBubble: true,
   autoSearch: false,
-  autoBlurStop: true,
+  autoBlurStop: false,
+  autoAdvance: true,
+  autoGui: true,
+  autoHidden: 'auto',
   autoBatch: 6,
-  autoConfidence: 0.35,
+  autoConfidence: 0,
   systemPrompt: DEFAULT_SYSTEM_PROMPT
 };
 

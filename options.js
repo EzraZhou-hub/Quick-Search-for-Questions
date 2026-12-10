@@ -128,6 +128,10 @@ const els = {
   selectionBubble: $('selectionBubble'),
   autoSearch: $('autoSearch'),
   autoBlurStop: $('autoBlurStop'),
+  autoAdvance: $('autoAdvance'),
+  autoGui: $('autoGui'),
+  refreshReport: $('refreshReport'),
+  autoReportBox: $('autoReportBox'),
   autoBatch: $('autoBatch'),
   autoBatchVal: $('autoBatchVal'),
   autoConfidence: $('autoConfidence'),
@@ -151,9 +155,12 @@ let defaults = {
   stream: true,
   selectionBubble: true,
   autoSearch: false,
-  autoBlurStop: true,
+  autoBlurStop: false,
+  autoAdvance: true,
+  autoGui: true,
+  autoHidden: 'auto',
   autoBatch: 6,
-  autoConfidence: 0.35,
+  autoConfidence: 0,
   systemPrompt: FALLBACK_PROMPT
 };
 
@@ -256,15 +263,18 @@ async function init() {
   els.stream.checked = current.stream !== false;
   els.selectionBubble.checked = current.selectionBubble !== false;
   els.autoSearch.checked = current.autoSearch === true;
-  els.autoBlurStop.checked = current.autoBlurStop !== false;
+  els.autoBlurStop.checked = current.autoBlurStop === true;
+  els.autoAdvance.checked = current.autoAdvance === true;
+  els.autoGui.checked = current.autoGui !== false;
   els.autoBatch.value = String(Math.min(20, Math.max(1, Number(current.autoBatch) || 6)));
   els.autoBatchVal.textContent = els.autoBatch.value;
-  els.autoConfidence.value = String(current.autoConfidence == null ? 0.35 : Number(current.autoConfidence));
+  els.autoConfidence.value = String(current.autoConfidence == null ? 0 : Number(current.autoConfidence));
   els.autoConfidenceVal.textContent = String(+(Number(els.autoConfidence.value).toFixed(2)));
   els.systemPrompt.value = current.systemPrompt;
 
   validateBaseUrl();
   loadStealth();
+  loadReport();
 
   if (upgradedFrom) {
     try {
@@ -295,6 +305,33 @@ async function loadStealth() {
     els.stealth.checked = false;
   }
   els.stealthTag.textContent = els.stealth.checked ? '已开启' : '未开启';
+}
+
+/** 最近一次自动答题的结构化报告：不用开 F12 也知道它识别到几题、卡在哪一步 */
+async function loadReport() {
+  const box = els.autoReportBox;
+  if (!box) return;
+  let r = null;
+  try {
+    r = await chrome.storage.local.get('autoReport');
+  } catch (e) {
+    box.textContent = '读不到记录：' + e.message;
+    return;
+  }
+  const rep = r && r.autoReport;
+  if (!rep) {
+    box.textContent = '还没有记录。去考试页按 Alt+Y 跑一次，再回来点「刷新」。';
+    return;
+  }
+  const when = rep.at ? new Date(rep.at).toLocaleString('zh-CN') : '';
+  const failed = (rep.failed || []).slice(0, 8).map((f) => '#' + f.i + ' ' + f.err).join('，');
+  box.textContent = [
+    when + '  ' + (rep.url || ''),
+    '',
+    rep.text || '',
+    rep.plan ? 'plan：' + rep.plan : '',
+    failed ? '失败题：' + failed : ''
+  ].filter(Boolean).join('\n');
 }
 
 async function toggleStealth() {
@@ -379,8 +416,10 @@ function readForm() {
     selectionBubble: els.selectionBubble.checked,
     autoSearch: els.autoSearch.checked,
     autoBlurStop: els.autoBlurStop.checked,
+    autoAdvance: els.autoAdvance.checked,
+    autoGui: els.autoGui.checked,
     autoBatch: Math.min(20, Math.max(1, Math.round(Number(els.autoBatch.value) || 6))),
-    autoConfidence: Number(els.autoConfidence.value) || 0.35,
+    autoConfidence: Math.max(0, Number(els.autoConfidence.value) || 0),
     systemPrompt: els.systemPrompt.value.trim() || defaults.systemPrompt
   };
 }
@@ -561,6 +600,7 @@ els.resetPrompt.addEventListener('click', () => {
 els.stealth.addEventListener('change', toggleStealth);
 els.save.addEventListener('click', save);
 els.test.addEventListener('click', testConnection);
+if (els.refreshReport) els.refreshReport.addEventListener('click', loadReport);
 
 els.apiKey.addEventListener('keydown', (e) => {
   if (e.key === 'Enter') save();

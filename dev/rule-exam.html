@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>rule exam - 深层包裹 / LCA 认不出题干，靠模型规则兜住</title>
+<style>
+  body { font: 14px/1.7 system-ui, "Microsoft YaHei"; margin: 20px; background: #f4f7fc; }
+  .cell { background: #fff; border: 1px solid #dde3ec; border-radius: 8px; padding: 12px 14px; margin-bottom: 12px; }
+  .hd { color: #94a3b8; font-size: 12px; }
+  .tt { color: #0f172a; font-weight: 600; font-size: 14px; }
+  .opt { padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+  .opt:hover { background: #f2f5fa; }
+  .opt.selected { background: #dbeafe; outline: 1px solid #60a5fa; }
+  #bar { position: fixed; right: 16px; bottom: 16px; font: 12px/1.5 monospace; background: #111; color: #0f0; padding: 8px 10px; border-radius: 6px; white-space: pre-wrap; max-width: 46vw; }
+</style>
+</head>
+<body>
+<div id="list"></div>
+<div id="bar">waiting</div>
+<script>
+  /* 每题的题干和选项被 4 层 div 隔开：靠"往上找前一个兄弟节点"这种浅层回退
+     爬不到题干，LCA 只能退化成"整段选项文字当题干"。这时只能靠模型给的选择器。 */
+  var POOL = [
+    ['下列哪个是质数？', ['4', '7', '9', '15'], 'B'],
+    ['HTTP 404 表示什么？', ['服务器内部错误', '资源不存在', '请求方法不允许', '请求超时'], 'B'],
+    ['二分查找的时间复杂度是？', ['O(n)', 'O(log n)', 'O(n^2)', 'O(1)'], 'B'],
+    ['下列哪个不属于操作系统？', ['Windows', 'Linux', 'MySQL', 'macOS'], 'C'],
+    ['TCP 属于 OSI 哪一层？', ['物理层', '网络层', '传输层', '应用层'], 'C'],
+    ['1 公里等于多少米？', ['100', '500', '1000', '10000'], 'C']
+  ];
+  var ANSWER = {};
+  POOL.forEach(function (p) { ANSWER[p[0]] = p[2]; });
+
+  var html = '';
+  for (var i = 0; i < 12; i++) {
+    var p = POOL[i % POOL.length];
+    var stem = '第 ' + (i + 1) + ' 题：' + p[0];
+    var opts = '';
+    for (var k = 0; k < 4; k++) {
+      opts += '<div class="opt">' + 'ABCD'.charAt(k) + '. ' + p[1][k] + '</div>';
+    }
+    html += '<div class="cell" data-i="' + (i + 1) + '">' +
+              '<div class="hd"><span class="no">' + (i + 1) + '.</span> <span class="tt">' + stem + '</span> <span>（1分）</span></div>' +
+              '<div class="w1"><div class="w2"><div class="w3"><div class="list">' + opts + '</div></div></div></div>' +
+            '</div>';
+  }
+  document.getElementById('list').innerHTML = html;
+
+  document.addEventListener('click', function (e) {
+    var t = e.target.closest && e.target.closest('.opt');
+    if (!t) return;
+    var box = t.closest('.cell');
+    Array.prototype.forEach.call(box.querySelectorAll('.opt'), function (x) { x.classList.remove('selected'); });
+    t.classList.add('selected');
+  });
+
+  window.__structAsked = 0;
+  window.__batchAsked = 0;
+  window.chrome = {
+    runtime: {
+      connect: function () {
+        var port = {
+          _cb: null,
+          postMessage: function (msg) {
+            var text = String((msg && msg.text) || '');
+            if (text.indexOf('页面结构树：') === 0) {
+              window.__structAsked++;
+              var rule = { qSel: '.cell', stemSel: '.tt', optSel: '.opt', cardSel: '', conf: 0.9 };
+              setTimeout(function () { if (port._cb) port._cb({ type: 'done', text: JSON.stringify(rule) }); }, 5);
+              return;
+            }
+            window.__batchAsked++;
+            var HEAD = '题目（JSON 数组，i 是题号）：\n';
+            var s = text.indexOf(HEAD);
+            var e = text.indexOf('\n\n逐题作答', s);
+            var items = [];
+            try { items = JSON.parse(text.slice(s + HEAD.length, e)); } catch (err) { items = []; }
+            var answers = items.map(function (it) {
+              var stem = String(it.stem || '').replace(/^第\s*\d+\s*题\s*[:：]\s*/, '').trim();
+              var L = ANSWER[stem] || 'A';
+              return { i: it.i, answer: [L], answerText: '', confidence: 0.9 };
+            });
+            setTimeout(function () { if (port._cb) port._cb({ type: 'done', text: JSON.stringify({ answers: answers }) }); }, 5);
+          },
+          onMessage: { addListener: function (fn) { port._cb = fn; } },
+          onDisconnect: { addListener: function () {} },
+          disconnect: function () {}
+        };
+        return port;
+      },
+      sendMessage: function () { return Promise.resolve({ ok: true }); },
+      storage: { local: { get: function () { return Promise.resolve({}); }, set: function () { return Promise.resolve(); } } }
+    }
+  };
+</script>
+<script src="../content/auto.js"></script>
+<script>
+  window.addEventListener('load', async function () {
+    var bar = document.getElementById('bar');
+    var out = {};
+    try {
+      var lca = window.__aisAuto.scan();
+      out.lcaRows = lca.length;
+      out.lcaStem = lca.length ? lca[0].stem : '';
+      out.lcaFrom = lca.length ? lca[0].from : '';
+      var lr = await window.__aisAuto.learn(true);
+      out.rule = lr.rule;
+      out.ruleN = lr.n;
+      var rows = window.__aisAuto.scan();
+      out.ruleRows = rows.length;
+      out.firstStem = rows.length ? rows[0].stem : '';
+      var a = lca.map(function (q) { return q.stem; }).sort().join('|');
+      var b = rows.map(function (q) { return q.stem; }).sort().join('|');
+      out.sameStems = a === b;
+      var r = await window.__aisAuto.runAll({});
+      out.solved = r.solved;
+      out.failed = r.failed.length;
+      var ok = 0;
+      document.querySelectorAll('.cell').forEach(function (c) {
+        var want = ANSWER[POOL[(Number(c.dataset.i) - 1) % POOL.length][0]];
+        var got = c.querySelector('.opt.selected');
+        if (got && got.textContent.trim().charAt(0) === want) ok++;
+      });
+      out.correct = ok;
+      out.batchAsked = window.__batchAsked;
+      out.structAsked = window.__structAsked;
+    } catch (e) {
+      out.error = e.message;
+    }
+    window.__result = out;
+    bar.textContent = JSON.stringify(out, null, 1);
+    document.title = 'DONE';
+  });
+</script>
+</body>
+</html>

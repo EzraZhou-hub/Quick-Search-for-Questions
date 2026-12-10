@@ -2,8 +2,8 @@
   "manifest_version": 3,
   "name": "AI 搜题助手 · 截屏 / 划词 / 大模型",
   "short_name": "AI 搜题",
-  "version": "1.2.2",
-  "description": "框选题目截图或划词选中题目，调用你自己的大模型 API 给出答案与解析，支持公式渲染、连续追问与历史记录；内置隐身模式，页面侧检测不到切屏与注入。",
+  "version": "1.3.0",
+  "description": "框选题目截图或划词选中题目，调用你自己的大模型 API 给出答案；自动答题采用混合式——模型只出语义答案，落点由页面自己完成，回读校验并在必要时单题升级为真实输入。内置隐身模式。",
   "minimum_chrome_version": "111",
   "permissions": [
     "activeTab",

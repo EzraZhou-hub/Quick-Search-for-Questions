@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>real exam - 复刻博思形态：96 题全渲染 / 共用 name / 一屏 3 题 / 右侧答题卡</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font: 14px/1.7 system-ui, "Microsoft YaHei"; margin: 0; background: #eef1f6; }
+  #app { display: flex; gap: 16px; padding: 16px; align-items: flex-start; }
+  .exam { flex: 1; min-width: 0; }
+  .q-item { background: #fff; border: 1px solid #dde3ec; border-radius: 8px; padding: 12px 14px; margin-bottom: 12px; display: none; }
+  .q-item.on { display: block; }
+  .q-head { color: #94a3b8; font-size: 12px; display: flex; gap: 10px; }
+  .q-stem { font-weight: 600; margin: 6px 0 10px; }
+  .q-opts { display: block; }
+  .q-opt { display: block; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+  .q-opt:hover { background: #f2f5fa; }
+  .q-opt input { margin-right: 6px; }
+  .q-foot { color: #cbd5e1; font-size: 12px; margin-top: 10px; display: flex; gap: 12px; }
+  .card { width: 240px; background: #fff; border: 1px solid #dde3ec; border-radius: 8px; padding: 12px; position: sticky; top: 16px; }
+  .card h3 { font-size: 13px; margin: 0 0 8px; color: #64748b; font-weight: 500; }
+  .grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; }
+  .cell { display: block; text-align: center; border: 1px solid #dde3ec; border-radius: 4px; font-size: 12px; line-height: 24px; height: 24px; cursor: pointer; color: #475569; }
+  .cell.done { background: #dbeafe; border-color: #93c5fd; color: #1e40af; }
+  .cell.cur { outline: 2px solid #60a5fa; }
+  #bar { position: fixed; right: 16px; bottom: 16px; font: 12px/1.5 monospace; background: #111; color: #0f0; padding: 8px 10px; border-radius: 6px; white-space: pre; max-width: 46vw; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="exam" id="exam"></div>
+  <aside class="card">
+    <h3>答题卡</h3>
+    <div class="grid" id="grid"></div>
+  </aside>
+</div>
+<div id="bar">waiting</div>
+
+<script>
+  /* 造一份"整卷一次渲染、所有 radio 共用 name=answer、一屏只显示 3 题"的卷子。
+     i % 2 === 0 的题把题干放进选项容器内部（考验位置切片），
+     其余题把题干放在容器外面（考验兄弟节点回退）。 */
+  var TOTAL = 96;
+  var POOL = [
+    ['下列哪个是质数？', ['4', '7', '9', '15'], 'B'],
+    ['HTTP 状态码 404 表示什么？', ['服务器错误', '资源不存在', '重定向', '请求超时'], 'B'],
+    ['二分查找的时间复杂度是？', ['O(n)', 'O(log n)', 'O(n^2)', 'O(1)'], 'B'],
+    ['下列哪个不属于操作系统？', ['Windows', 'Linux', 'MySQL', 'macOS'], 'C'],
+    ['TCP 位于 OSI 模型的哪一层？', ['物理层', '网络层', '传输层', '应用层'], 'C'],
+    ['1 公里等于多少米？', ['100', '500', '1000', '10000'], 'C'],
+    ['标准大气压下水的沸点是？', ['50℃', '100℃', '200℃', '273℃'], 'B'],
+    ['下列哪个是哺乳动物？', ['鲨鱼', '海豚', '鳄鱼', '青蛙'], 'B']
+  ];
+
+  var ANSWER_BY_STEM = {};
+  POOL.forEach(function (p) { ANSWER_BY_STEM[p[0]] = p[2]; });
+
+  var exam = document.getElementById('exam');
+  var grid = document.getElementById('grid');
+  var truth = {};          // 题号 → 正确字母
+  var html = '';
+  for (var i = 1; i <= TOTAL; i++) {
+    var p = POOL[(i - 1) % POOL.length];
+    var ans = p[2];
+    truth[i] = ans;
+    var stem = '第 ' + i + ' 题：' + p[0];
+    var opts = '';
+    for (var k = 0; k < 4; k++) {
+      var L = 'ABCD'.charAt(k);
+      opts += '<label class="q-opt"><input type="radio" name="answer" value="' + L + '">' +
+              '<span>' + L + '. ' + p[1][k] + '</span></label>';
+    }
+    var inner = (i % 2 === 0)
+      ? '<form class="q-opts" onsubmit="return false"><div class="stem-in">' + stem + '</div>' + opts + '</form>'
+      : '<div class="q-stem">' + stem + '</div><form class="q-opts" onsubmit="return false">' + opts + '</form>';
+    html += '<div class="q-item" data-i="' + i + '">' +
+              '<div class="q-head"><span>' + i + '.</span><span>单选题</span><span>（1分）</span></div>' +
+              inner +
+              '<div class="q-foot"><span>上一题</span><span>下一题</span><span>标记</span><span>纠错</span></div>' +
+            '</div>';
+  }
+  exam.innerHTML = html;
+  var cellHtml = '';
+  for (var j = 1; j <= TOTAL; j++) cellHtml += '<a class="cell" data-i="' + j + '">' + j + '</a>';
+  grid.innerHTML = cellHtml;
+
+  /* 一屏 3 题：只切 display，DOM 里 96 题全在 */
+  var page = 0;
+  function showPage(p) {
+    var items = exam.querySelectorAll('.q-item');
+    for (var i = 0; i < items.length; i++) items[i].classList.remove('on');
+    for (var k = p * 3; k < Math.min(p * 3 + 3, items.length); k++) items[k].classList.add('on');
+    var cells = grid.querySelectorAll('.cell');
+    for (var m = 0; m < cells.length; m++) cells[m].classList.toggle('cur', Math.floor(m / 3) === p);
+  }
+  showPage(0);
+
+  grid.addEventListener('click', function (e) {
+    var a = e.target.closest('.cell');
+    if (!a) return;
+    page = Math.floor((Number(a.dataset.i) - 1) / 3);
+    showPage(page);
+  });
+
+  /* 答过就打勾，模拟真实答题卡 */
+  exam.addEventListener('change', function (e) {
+    if (!e.target.matches('input[type=radio]')) return;
+    var item = e.target.closest('.q-item');
+    var n = item.dataset.i;
+    var cell = grid.querySelector('.cell[data-i="' + n + '"]');
+    if (cell) cell.classList.add('done');
+  });
+
+  /* 假模型：真的读题干和选项，按真值返回答案（等价于一个听话的 LLM） */
+  var HEAD = '题目（JSON 数组，i 是题号）：\n';
+  var TAIL = '\n\n逐题作答';
+  window.__asked = 0;
+  window.__bullet = {};
+  window.chrome = {
+    runtime: {
+      connect: function () {
+        var port = {
+          _cb: null,
+          postMessage: function (msg) {
+            window.__asked++;
+            var text = String((msg && msg.text) || '');
+            var s = text.indexOf(HEAD);
+            var e = text.indexOf(TAIL, s);
+            var items = [];
+            try { items = JSON.parse(text.slice(s + HEAD.length, e)); } catch (err) { items = []; }
+            var answers = items.map(function (it) {
+              var L = ANSWER_BY_STEM[String(it.stem || '').trim()] || 'A';
+              window.__bullet[it.i] = { stem: it.stem, opts: (it.options || []).length, L: L };
+              return { i: it.i, answer: [L], answerText: '', confidence: 0.93 };
+            });
+            var payload = { answers: answers };
+            setTimeout(function () { if (port._cb) port._cb({ type: 'done', text: JSON.stringify(payload) }); }, 5);
+          },
+          onMessage: { addListener: function (fn) { port._cb = fn; } },
+          onDisconnect: { addListener: function () {} },
+          disconnect: function () {}
+        };
+        return port;
+      },
+      sendMessage: function () { return Promise.resolve({ ok: true }); },
+      storage: { local: { get: function () { return Promise.resolve({}); }, set: function () { return Promise.resolve(); } } }
+    }
+  };
+</script>
+<script src="../content/auto.js"></script>
+<script>
+  window.addEventListener('load', async function () {
+    var bar = document.getElementById('bar');
+    var t0 = Date.now();
+    var rows = window.__aisAuto.scan();
+    var r = await window.__aisAuto.runAll({});
+    var picked = [];
+    var wrong = [];
+    var dirty = [];
+    document.querySelectorAll('.q-item').forEach(function (item) {
+      var n = Number(item.dataset.i);
+      var on = item.querySelector('input:checked');
+      var got = on ? on.value : '';
+      picked.push(got || '-');
+      if (got !== truth[n]) wrong.push(n + ':' + got + '≠' + truth[n]);
+    });
+    rows.forEach(function (q) {
+      if (/第\s*\d+\s*题|1分|上一题|答题卡|单选题/.test(q.stem)) dirty.push(q.index + ':' + q.stem.slice(0, 30));
+    });
+    var done = document.querySelectorAll('.cell.done').length;
+    window.__result = {
+      detected: rows.length,
+      solved: r.solved,
+      failed: r.failed.length,
+      asked: window.__asked,
+      answered: picked.filter(function (x) { return x && x !== '-'; }).length,
+      correct: TOTAL - wrong.length,
+      wrong: wrong.slice(0, 8),
+      dirty: dirty.slice(0, 6),
+      doneCells: done,
+      froms: rows.reduce(function (a, q) { a[q.from] = (a[q.from] || 0) + 1; return a; }, {}),
+      ms: Date.now() - t0,
+      firstStem: rows.length ? rows[0].stem : '',
+      hidden: window.__aisAuto.state.includeHidden
+    };
+    bar.textContent =
+      'detected ' + window.__result.detected + ' / solved ' + r.solved + ' / failed ' + r.failed.length +
+      '\ncorrect ' + window.__result.correct + '/' + TOTAL + '  asked ' + window.__asked +
+      '\nfroms ' + JSON.stringify(window.__result.froms) + '  hidden ' + window.__result.hidden +
+      '\nfirst: ' + window.__result.firstStem +
+      (wrong.length ? '\nWRONG ' + wrong.slice(0, 5).join(' ') : '') +
+      (dirty.length ? '\nDIRTY ' + dirty.slice(0, 3).join(' | ') : '');
+    document.title = 'DONE';
+  });
+</script>
+</body>
+</html>

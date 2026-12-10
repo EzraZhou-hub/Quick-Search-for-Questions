@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>step exam - 一题一面：答完点「下一题」，或答完自动跳</title>
+<style>
+  body { font: 14px/1.7 system-ui, "Microsoft YaHei"; margin: 24px; background: #eef1f6; }
+  #app { max-width: 720px; margin: 0 auto; background: #fff; border: 1px solid #dde3ec; border-radius: 10px; padding: 16px 18px; }
+  .hd { color: #94a3b8; font-size: 12px; margin-bottom: 8px; }
+  .stem { font-weight: 600; margin-bottom: 10px; }
+  .opt { display: block; padding: 5px 8px; border-radius: 6px; cursor: pointer; }
+  .opt:hover { background: #f2f5fa; }
+  .opt.selected { background: #dbeafe; outline: 1px solid #60a5fa; }
+  .bar { margin-top: 14px; display: flex; gap: 10px; }
+  .bar button { padding: 5px 14px; }
+  #bar { position: fixed; right: 16px; bottom: 16px; font: 12px/1.5 monospace; background: #111; color: #0f0; padding: 8px 10px; border-radius: 6px; white-space: pre-wrap; max-width: 46vw; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="hd">第 <span id="cur">1</span> / <span id="total">24</span> 题 · 单选题 · （1分）</div>
+  <div id="q"></div>
+  <div class="bar">
+    <button id="prev">上一题</button>
+    <button id="next">下一题</button>
+    <button id="submit">交卷</button>
+  </div>
+</div>
+<div id="bar">waiting</div>
+<script>
+  var AUTO = /auto=1/.test(location.search);
+  var TOTAL = 24;
+  var POOL = [
+    ['下列哪个是质数？', ['4', '7', '9', '15'], 'B'],
+    ['HTTP 404 表示什么？', ['服务器内部错误', '资源不存在', '请求方法不允许', '请求超时'], 'B'],
+    ['二分查找的时间复杂度是？', ['O(n)', 'O(log n)', 'O(n^2)', 'O(1)'], 'B'],
+    ['下列哪个不属于操作系统？', ['Windows', 'Linux', 'MySQL', 'macOS'], 'C'],
+    ['TCP 属于 OSI 哪一层？', ['物理层', '网络层', '传输层', '应用层'], 'C'],
+    ['1 公里等于多少米？', ['100', '500', '1000', '10000'], 'C'],
+    ['标准大气压下水的沸点是？', ['50℃', '100℃', '200℃', '273℃'], 'B'],
+    ['下列哪个是哺乳动物？', ['鲨鱼', '海豚', '鳄鱼', '青蛙'], 'B']
+  ];
+  var ANSWER = {};
+  POOL.forEach(function (p) { ANSWER[p[0]] = p[2]; });
+
+  var idx = 0;
+  var picked = {};
+  window.__clicks = 0;
+  window.__submitted = false;
+
+  function render() {
+    var p = POOL[idx % POOL.length];
+    var html = '<div class="stem">第 ' + (idx + 1) + ' 题：' + p[0] + '</div>';
+    for (var k = 0; k < 4; k++) {
+      var L = 'ABCD'.charAt(k);
+      var on = picked[idx] === L ? ' selected' : '';
+      html += '<div class="opt' + on + '" data-l="' + L + '">' + L + '. ' + p[1][k] + '</div>';
+    }
+    document.getElementById('q').innerHTML = html;
+    document.getElementById('cur').textContent = String(idx + 1);
+  }
+
+  function go(delta) {
+    var n = idx + delta;
+    if (n < 0 || n >= TOTAL) return;
+    idx = n;
+    render();
+  }
+
+  document.getElementById('q').addEventListener('click', function (e) {
+    var o = e.target.closest('.opt');
+    if (!o) return;
+    picked[idx] = o.dataset.l;
+    render();
+    if (AUTO) setTimeout(function () { go(1); }, 350);   // 答完自己跳，不用点按钮
+  });
+
+  document.getElementById('next').addEventListener('click', function () {
+    window.__clicks++;
+    go(1);
+  });
+  document.getElementById('prev').addEventListener('click', function () { go(-1); });
+  document.getElementById('submit').addEventListener('click', function () { window.__submitted = true; });
+
+  if (AUTO) document.getElementById('next').style.display = 'none';
+  render();
+
+  window.__asks = 0;
+  window.chrome = {
+    runtime: {
+      connect: function () {
+        var port = {
+          _cb: null,
+          postMessage: function (msg) {
+            window.__asks++;
+            var text = String((msg && msg.text) || '');
+            var HEAD = '题目（JSON 数组，i 是题号）：\n';
+            var s = text.indexOf(HEAD);
+            var e = text.indexOf('\n\n逐题作答', s);
+            var items = [];
+            try { items = JSON.parse(text.slice(s + HEAD.length, e)); } catch (err) { items = []; }
+            var answers = items.map(function (it) {
+              var stem = String(it.stem || '').replace(/^第\s*\d+\s*题\s*[:：]\s*/, '').trim();
+              return { i: it.i, answer: [ANSWER[stem] || 'A'], answerText: '', confidence: 0.92 };
+            });
+            setTimeout(function () { if (port._cb) port._cb({ type: 'done', text: JSON.stringify({ answers: answers }) }); }, 5);
+          },
+          onMessage: { addListener: function (fn) { port._cb = fn; } },
+          onDisconnect: { addListener: function () {} },
+          disconnect: function () {}
+        };
+        return port;
+      },
+      sendMessage: function () { return Promise.resolve({ ok: true }); },
+      storage: { local: { get: function () { return Promise.resolve({}); }, set: function () { return Promise.resolve(); } } }
+    }
+  };
+</script>
+<script src="../content/auto.js"></script>
+<script>
+  window.addEventListener('load', async function () {
+    var t0 = Date.now();
+    var out = { mode: AUTO ? 'auto-jump' : 'next-button' };
+    try {
+      var r = await window.__aisAuto.runAll({});
+      out.solved = r.solved;
+      out.failed = r.failed.length;
+      out.screens = window.__aisAuto.state.screens;
+      out.clicks = window.__clicks;
+      out.submitted = window.__submitted;
+      out.asks = window.__asks;
+      out.stop = r.stopped || '';
+      var ok = 0;
+      for (var i = 0; i < TOTAL; i++) {
+        if (picked[i] === ANSWER[POOL[i % POOL.length][0]]) ok++;
+      }
+      out.correct = ok;
+      out.answered = Object.keys(picked).length;
+    } catch (e) {
+      out.error = e.message;
+    }
+    out.ms = Date.now() - t0;
+    window.__result = out;
+    document.getElementById('bar').textContent = JSON.stringify(out, null, 1);
+    document.title = 'DONE';
+  });
+</script>
+</body>
+</html>

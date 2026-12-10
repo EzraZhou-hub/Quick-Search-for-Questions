@@ -1,458 +1,663 @@
-/* content/auto.js - 自动答题引擎 v2
- * 零人工介入：自校准选择器 + 点击后校验 + 失败换策略重试 + 结果落盘
- * 快捷键（chrome.commands，可在扩展设置里改）：Alt+Y 开跑 / Alt+U 停止
+/* content/auto.js — 自动答题引擎 v3（混合式：模型出语义答案，页面负责落点）
+ *
+ * 设计要点（与 v2 的根本差别）
+ * 1. 识别只有一条算法：收集"选项原子" → 相邻原子求最近公共祖先 → 按祖先规模切题。
+ *    不按 name 分组、不依赖 class、不投票打分。整卷 96 题共用 name 时也切成 96 段。
+ * 2. 题干用"位置切片"：取容器里第一个选项之前的全部文本，不再用"删字符串"。
+ * 3. 每个站点可让模型产出一次结构规则（qSel/stemSel/optSel），现场自验后缓存复用。
+ * 4. 模型只回语义答案（字母 / 文本），坐标由 DOM 算：落点准确率不受视觉误差影响。
+ * 5. DOM 落不下去（isTrusted 拦截、canvas 题）时，单题升级到真实输入，不整卷切 GUI。
+ * 6. 每题有 qid，落台账；Alt+Y 重跑从断点续，不重复问、不重复烧 token。
+ * 7. 焦点：hidden 暂停，blur 只计数（严格模式可开）。DevTools 抢焦点不再导致零题。
+ *
+ * 快捷键（chrome.commands）：Alt+Y 开始 / Alt+U 停止
  */
 (() => {
-  if (window.__aisAuto) return;
+  if (window.__aisAuto && window.__aisAuto.version === 3) return;
+
   const TAG = '[auto]';
+  const VERSION = 3;
+
+  /* ============================================================
+   * 0. 基础工具
+   * ============================================================ */
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const rnd = (a, b) => a + Math.random() * (b - a);
-  const RADIO = 'input[type=radio],input[type=checkbox]';
-  const visStrict = (el) => {
+  const clamp = (v, a, b) => Math.min(Math.max(v, a), b);
+  const oneLine = (s) => String(s == null ? '' : s).replace(/[\s\u00a0\u3000]+/g, ' ').trim();
+  const rawTxt = (el) => (el ? String(el.innerText || el.textContent || '') : '');
+  const txt = (el) => oneLine(rawTxt(el));
+
+  const SEL_INPUT = 'input[type=radio],input[type=checkbox]';
+  const ROLE_SEL = '[role=radio],[role=checkbox],[role=option]';
+  const TEXT_OPT = /^\s*[A-H]\s*[.、)）:：]\s*\S/;
+  const MAX_OPT = 12;          // 一道题的选项上限：超过就在这对原子之间断开
+
+  const state = {
+    version: VERSION,
+    running: false,
+    watching: false,
+    stop: false,
+    stopReason: '',
+    paused: false,
+    solved: 0,
+    failed: [],
+    log: [],
+    plan: '',
+    screens: 0,
+    lastSig: '',
+    runIds: null,
+    includeHidden: false,
+    siteRule: null,
+    scale: 0,
+    nativeDown: false,
+    focus: { blur: 0, hidden: 0 },
+    stats: { detected: 0, visible: 0, hiddenQ: 0, batch: 0, miss: 0, parseFail: 0, applyFail: 0, escalated: 0, textQ: 0, clicked: 0, skippedScreen: 0 },
+    prefs: {
+      autoBatch: 6,
+      autoConfidence: 0,
+      autoBlurStop: false,
+      autoAdvance: true,
+      autoMaxScreen: 120,
+      autoGui: true,
+      autoHidden: 'auto',
+      autoSearch: false
+    }
+  };
+
+  /* ============================================================
+   * 1. 清洗层：页面上的垃圾文字不进 prompt
+   * ============================================================ */
+  const NOISE_TOKEN = /(第\s*\d+\s*题|\d+\s*[\/／]\s*\d+\s*题|共\s*\d+\s*题|单选题?|多选题?|判断题?|填空题?|简答题?|计算题?|上一题|下一题|上一页|下一页|答题卡|交卷|提交试卷?|保存|返回|标记|纠错|收藏|已保存|自动保存|加载中|\d+\s*分|倒计时|剩余时间\s*[:：]?\s*\d{1,2}\s*[:：]\s*\d{2})/g;
+  const INLINE_NOISE = [
+    /第\s*\d+\s*题\s*[\/／]?\s*共\s*\d+\s*题/g,
+    /[（(]\s*\d+(?:\.\d+)?\s*分\s*[）)]/g,
+    /剩余时间\s*[:：]?\s*\d{1,2}\s*[:：]\s*\d{2}(?:\s*[:：]\s*\d{2})?/g
+  ];
+  const BTN_WORDS = /(上一题|下一题|上一页|下一页|答题卡|交卷|提交试卷|标记|纠错|收藏|返回)/g;
+
+  /** 整行都是噪声才丢。"判断题：HTTP 是无状态协议" 这种只去掉前缀词，题干必须留下 */
+  function onlyNoise(line) {
+    const rest = oneLine(String(line || '').replace(NOISE_TOKEN, ' '));
+    return rest.length === 0;
+  }
+
+  function cleanStem(s) {
+    const lines = String(s || '').split(/[\n\r]+/).map(oneLine).filter(Boolean);
+    const out = [];
+    for (const line0 of lines) {
+      let t = line0;
+      for (const re of INLINE_NOISE) t = t.replace(re, ' ');
+      // 题号可能叠两层："1. 第 1 题：……"，反复剥到稳定为止
+      for (let k = 0; k < 3; k += 1) {
+        const prev = t;
+        t = oneLine(t.replace(/^第\s*\d+\s*题\s*[:：.、]?\s*/, ''));
+        t = oneLine(t.replace(/^[（(]?\d{1,3}\s*[)）.、．]\s*/, ''));
+        if (t === prev) break;
+      }
+      if (!t) continue;
+      if (t.length <= 32 && onlyNoise(t)) continue;
+      t = oneLine(t.replace(BTN_WORDS, ' ')).replace(/^[\s:：,，.、]+/, '');
+      if (t && /[\u4e00-\u9fa5A-Za-z0-9]/.test(t)) out.push(t);
+    }
+    return oneLine(out.join(' ')).slice(0, 1200);
+  }
+
+  function cleanOption(s) {
+    let t = oneLine(s);
+    t = t.replace(/^[A-H]\s*[.、)）:：]\s*/, '');
+    for (const re of INLINE_NOISE) t = t.replace(re, ' ');
+    t = t.replace(/[（(]\s*[）)]/g, ' ');
+    return oneLine(t).slice(0, 400);
+  }
+
+  function hash8(s) {
+    let h = 2166136261;
+    const str = String(s || '');
+    for (let i = 0; i < str.length; i += 1) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(36);
+  }
+
+  function sim(a, b) {
+    if (!a || !b) return 0;
+    if (a === b) return 1;
+    if (a.includes(b) || b.includes(a)) return Math.min(a.length, b.length) / Math.max(a.length, b.length);
+    const set = new Set(b);
+    let n = 0;
+    for (const ch of new Set(a)) if (set.has(ch)) n += 1;
+    return n / Math.max(a.length, b.length);
+  }
+
+  /* ============================================================
+   * 2. 原子收集：只找"可以被选中的东西"，不判断题目边界
+   * ============================================================ */
+  function visStrict(el) {
     if (!el || !el.getBoundingClientRect) return false;
     const r = el.getBoundingClientRect();
     if (r.width < 2 || r.height < 2) return false;
     const s = getComputedStyle(el);
-    return s.visibility !== 'hidden' && s.display !== 'none' && Number(s.opacity) > 0.05;
-  };
-  /** 默认只看可见元素；state.includeHidden=true 时连 display:none 的题一起收 */
+    return s.display !== 'none' && s.visibility !== 'hidden' && Number(s.opacity) > 0.05;
+  }
   const vis = (el) => (state.includeHidden ? Boolean(el) : visStrict(el));
-  const txt = (el) => (el ? (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim() : '');
-  /** 保留换行：题干要做行级去噪（按钮文字、统计条、水印各占一行） */
-  const rawTxt = (el) => (el ? String(el.innerText || el.textContent || '') : '');
-  const stripLetters = (s) => String(s || '').replace(/^\s*[A-H]\s*[.\u3001\)\uff09]\s*/, '');
 
-  /* ---------- 清洗层：把页面上"没用的部分"直接从题目里删掉 ----------
-   * 考试页塞进题干容器的垃圾主要有：上一题/下一题按钮、交卷条、答题卡统计、
-   * 剩余时间、自动保存提示、姓名/学号水印、题号、分值标注、"共 50 题"。
-   * 这些文字一旦进 prompt，模型会拿它当题目条件，答案就飘。 */
-  const NOISE_LINE = new RegExp(
-    '^(?:' +
-      '第\\s*\\d+\\s*题(?:\\s*[\\/／]?\\s*共\\s*\\d+\\s*题)?' +
-      '|\\d+\\s*[\\/／]\\s*\\d+' +
-      '|共\\s*\\d+\\s*[题页]' +
-      '|上一题|下一题|上一篇|下一篇|上一页|下一页|上一步|下一步|返回|返回列表|退出|退出考试|关闭' +
-      '|交卷|交卷并退出|提交|提交试卷|提交答案|保存|暂存|保存进度|保存并退出|收藏|取消收藏' +
-      '|标记|取消标记|纠错|举报|查看解析|解析|答题卡|重新作答|重做|清空|清空本题|重置' +
-      '|全屏|退出全屏|放大|缩小|字体|字号|帮助|使用说明|收起|展开' +
-      '|loading|Loading|LOADING|正在加载|加载中|请稍候|已保存|自动保存|已自动保存' +
-      '|剩余时间[:：\\s]*[\\d:：]+|倒计时[:：\\s]*[\\d:：]+' +
-      '|姓名[:：].*|学号[:：].*|考号[:：].*|座位号[:：].*|考试时间[:：].*|考试科目[:：].*' +
-      '|单选|多选|判断|填空|简答|已答|未答|标记题|当前题' +
-    ')$',
-    'i'
-  );
-  const NOISE_INLINE = [
-    /第\s*\d+\s*题\s*[.\u3001．:：]?\s*(?:\/\s*共\s*\d+\s*题)?/g,
-    /第\s*\d+\s*题\s*[\/／]\s*共\s*\d+\s*题/g,
-    /[（(【\[]\s*共\s*\d+\s*[题页]\s*[）)】\]]/g,
-    /[（(【\[]\s*\d+(?:\.\d+)?\s*分\s*[）)】\]]/g,
-    /[（(【\[]?\s*本题\s*\d+(?:\.\d+)?\s*分\s*[）)】\]]?/g,
-    /剩余时间[:：]?\s*\d{1,2}[:：]\d{2}(?:[:：]\d{2})?/g,
-    /倒计时[:：]?\s*\d{1,2}[:：]\d{2}(?:[:：]\d{2})?/g,
-    /当前第\s*\d+\s*题/g
-  ];
-
-  /** 行内"按钮/统计"词：出现即删（带空格边界，避免误伤正文） */
-  const INLINE_BUTTON_WORDS = new RegExp(
-    '(?:^|\\s)(?:上一题|下一题|上一篇|下一篇|上一页|下一页|上一步|下一步|返回列表|返回|退出|收藏|已收藏|标记|取消标记|纠错|举报|答题卡|交卷|提交|保存|暂存|重做|清空|全屏|帮助|已答|未答|必答|选做)(?=\\s|$)',
-    'g'
-  );
-  const INLINE_SCORE = /(?:^|\s)\d+(?:\.\d+)?\s*分(?=\s|$)/g;
-
-  /** 一整行都是噪声 token（题型、分值、题号、按钮）→ 整行丢掉 */
-  const NOISE_TOKEN = /^(?:上一题|下一题|上一篇|下一篇|上一页|下一页|上一步|下一步|返回|返回列表|退出|收藏|标记|纠错|举报|答题卡|交卷|提交|保存|暂存|重做|清空|全屏|帮助|已答|未答|必答|选做|单选题|多选题|判断题|填空题|简答题|论述题|不定项选择题|单选题?|多选题?)$/;
-  function lineIsNoise(line) {
-    if (NOISE_LINE.test(line)) return true;
-    const toks = line.split(/[\s|｜·]+/).filter(Boolean);
-    if (!toks.length) return true;
-    return toks.every((t) => NOISE_TOKEN.test(t) || /^\d+(?:\.\d+)?\s*分$/.test(t) || /^[（(]?\d+[）)]?[.、]?$/.test(t));
+  function ours(el) {
+    try {
+      const root = el.getRootNode && el.getRootNode();
+      if (root && root.host) return true;
+    } catch (e) { /* ignore */ }
+    return false;
   }
 
-  const squash = (s) =>
-    String(s == null ? '' : s)
-      .replace(/\u00a0/g, ' ')
-      .replace(/[ \t\u3000]+/g, ' ')
-      .replace(/\s*\n\s*/g, '\n')
-      .trim();
-
-  /** 题干：逐行丢掉噪声行 → 去掉行内统计/分值/按钮 → 去掉行首题号 */
-  function cleanStem(raw) {
-    let s = squash(raw);
-    if (!s) return '';
-    s = s
-      .split('\n')
-      .map((line) => line.trim())
-      .filter((line) => line && !lineIsNoise(line))
-      .join('\n');
-    for (const re of NOISE_INLINE) s = s.replace(re, ' ');
-    s = s.replace(INLINE_BUTTON_WORDS, ' ').replace(INLINE_SCORE, ' ');
-    s = s.replace(/^(?:第\s*\d+\s*题[.、．:：\s]*|[（(]\s*\d+\s*[）)]\s*|\d+\s*[.、．)）]\s*)/, '');
-    s = s
-      .split('\n')
-      .map((line) => line.replace(/ {2,}/g, ' ').trim())
-      .filter(Boolean)
-      .join(' ')
-      .trim();
-    return s.slice(0, 1200);
+  function regionOf(el) {
+    const near = el.closest('label,li,tr,td,dd,dt');
+    if (near) return near;
+    let p = el.parentElement;
+    for (let i = 0; i < 4 && p; i += 1) {
+      const t = txt(p);
+      if (t && t.length <= 160) return p;
+      p = p.parentElement;
+    }
+    return el.parentElement;
   }
 
-  /** 选项：去掉页面自带的字母前缀、尾部"（2分）"、空括号、按钮残留 */
-  function cleanOption(raw) {
-    let s = stripLetters(squash(raw));
-    s = s.replace(/^\s*[A-H]\s*[.、．)）:：]\s*/, '');
-    s = s
-      .replace(/[（(【\[]\s*\d+(?:\.\d+)?\s*分\s*[）)】\]]\s*$/, '')
-      .replace(/[（(]\s*[)）]\s*$/, '')
-      .trim();
-    return s.replace(/ {2,}/g, ' ').slice(0, 300);
+  /** 全页 radio/checkbox 数 vs 真正可见的数：差得多说明题目是"全渲染 + 只显示一屏" */
+  function decideHidden() {
+    const pref = state.prefs.autoHidden;
+    if (pref === 'off') return false;
+    if (pref === 'on') return true;
+    const nodes = document.querySelectorAll(SEL_INPUT + ',' + ROLE_SEL);
+    if (nodes.length < 8) return false;
+    let seen = 0;
+    for (const el of nodes) if (visStrict(el)) seen += 1;
+    return nodes.length >= Math.max(2, seen) * 2;
   }
 
-  const contentKey = (s) => String(s || '').replace(/[\s\p{P}\p{S}]/gu, '').toLowerCase();
-
-  /**
-   * 选项整理：空选项 / 纯符号 / 噪声行 / 超长 / 重复项直接删除，
-   * 删完按位置重新编号 A、B、C…（原字母记在 srcLetter，模型给原字母也能对上）。
-   */
-  function normalizeOptions(list) {
+  function collectAtoms() {
+    const out = [];
     const seen = new Set();
-    const kept = [];
-    for (const o of list || []) {
-      const text = cleanOption(o.text || o.raw || '');
-      if (!text) continue;
-      if (!/[\u4e00-\u9fa5A-Za-z0-9]/.test(text)) continue;
-      if (NOISE_LINE.test(text)) continue;
-      const key = contentKey(text);
-      if (!key || seen.has(key)) continue;
-      seen.add(key);
-      kept.push(Object.assign({}, o, { text, raw: o.raw || o.text, srcLetter: o.letter }));
-    }
-    return kept.map((o, i) => Object.assign(o, { letter: String.fromCharCode(65 + i) }));
-  }
-
-  /** 多选题判定：checkbox、题干里的"多选/不定项/选出所有" */
-  function isMulti(q) {
-    const opts = (q && q.options) || [];
-    if (opts.some((o) => o.input && /checkbox/i.test(String(o.input.type || '')))) return true;
-    return /(多选|不定项|选出所有|选择所有|全部正确|至少选|两项以上)/.test((q && q.stem) || '');
-  }
-
-  /* ---------- 通用容器 ---------- */
-  function groupOf(el) {
-    const start = (el && el.parentElement) || el;
-    return (start && start.closest && start.closest('[class*=question],[class*=subject],[class*=item],fieldset,form,li,tr')) || (start && start.parentElement) || document.body;
-  }
-
-  /** 选项节点的最近公共祖先 = 这道题真正的容器。
-   *  用 groupOf 的粗略匹配会把"整个题目列表"当成一题（考试页常见），结果只认出 1 题。 */
-  function lcaOf(nodes) {
-    const list = (nodes || []).filter(Boolean);
-    if (!list.length) return document.body;
-    if (list.length === 1) return list[0].parentElement || document.body;
-    const chain = (el) => {
-      const out = [];
-      let n = el;
-      while (n && n.nodeType === 1) { out.push(n); n = n.parentElement; }
-      return out;
+    const push = (el, kind, region) => {
+      if (!el || seen.has(el) || ours(el)) return;
+      seen.add(el);
+      out.push({ el, kind, region: region || regionOf(el) });
     };
-    const first = chain(list[0]);
-    for (const node of list.slice(1)) {
-      const set = new Set(chain(node));
-      const idx = first.findIndex((x) => set.has(x));
-      if (idx === -1) return document.body;
-      first.length = idx + 1;
+
+    for (const el of document.querySelectorAll(SEL_INPUT)) {
+      if (!vis(el)) continue;
+      push(el, el.type === 'checkbox' ? 'check' : 'radio', regionOf(el));
     }
-    const lca = first[first.length - 1];
-    if (!lca || lca === document.documentElement || lca === document.body) {
-      return groupOf(list[0]);
+    for (const el of document.querySelectorAll(ROLE_SEL)) {
+      if (!vis(el)) continue;
+      push(el, el.getAttribute('role') === 'checkbox' ? 'check' : 'radio', el);
     }
-    return lca;
-  }
-
-  /** 题干容器：优先题目自己身上的标题元素，其次往前一个兄弟节点借文字 */
-  function stemOf(host, options) {
-    if (!host) return '';
-    const titleEl = host.querySelector('[class*=stem],[class*=title],[class*=subject],[class*=content]');
-    if (titleEl && txt(titleEl).length >= 2) return txt(titleEl);
-    const prev = host.previousElementSibling;
-    if (prev && prev.textContent && txt(prev).length >= 2 && txt(prev).length < 600) return txt(prev);
-    return '';
-  }
-  function mkOption(node, label, i, letter) {
-    const raw = txt(label);
-    const lab = node.closest ? node.closest('label') : null;
-    const input = node.tagName === 'INPUT' ? node : (lab ? lab.querySelector(RADIO) : null);
-    return { letter: letter || String.fromCharCode(65 + i), text: stripLetters(raw) || raw, raw, node, label, input, rect: (label || node).getBoundingClientRect() };
-  }
-  function mkQuestion(host, options, mode) {
-    // 题干从容器原文里抠：先把选项文字整段摘掉，再走清洗
-    let stem = rawTxt(host);
-    for (const o of options) {
-      const raw = o && (o.raw || o.text);
-      if (raw && raw.length >= 2 && stem.includes(raw)) stem = stem.split(raw).join(' ');
+    // 纯文本选项：没有任何 input/role 特征时，靠 "A." / "A、" 这类前缀认
+    for (const el of document.querySelectorAll('div,li,td,dd,span,p,a')) {
+      if (!vis(el) || seen.has(el)) continue;
+      if (el.children.length > 6) continue;
+      if (el.querySelector(SEL_INPUT)) continue;
+      if (el.closest(ROLE_SEL)) continue;
+      // 关键：排除"某个选项自己的文字"（<label><input>A. 4</label> 里的 A. 4）。
+      // 只看选项自己的容器，不能往上扫到 body —— 否则整页只要有一个 input，
+      // 所有纯文本选项都会被误杀。
+      if (el.closest('label')) continue;
+      const par = el.parentElement;
+      if (par && par.querySelector(':scope > input[type=radio], :scope > input[type=checkbox]')) continue;
+      if (par && par.matches && par.matches(ROLE_SEL)) continue;
+      const t = txt(el);
+      if (!t || t.length > 200 || !TEXT_OPT.test(t)) continue;
+      let deeper = false;
+      for (const c of el.children) {
+        if (c.children.length === 0 && TEXT_OPT.test(txt(c))) { deeper = true; break; }
+      }
+      if (deeper) continue;
+      push(el, 'node', el);
     }
-    stem = cleanStem(stem);
-    if (stem.length < 4) {
-      const s = stemOf(host, options);
-      if (s) stem = cleanStem(s);
-    }
-    // 题干在表格外面 / 容器里只有选项时，往上或往前借一段文字
-    if (stem.length < 4) {
-      const prev = host.previousElementSibling;
-      const parentTxt = host.parentElement && host.parentElement !== document.body ? txt(host.parentElement) : '';
-      const candidate = prev ? txt(prev).slice(0, 300) : parentTxt.slice(0, 300);
-      if (candidate) {
-        const c = cleanStem(candidate);
-        if (c.length > stem.length) stem = c;
-      }
-    }
-    return { host, options: normalizeOptions(options), mode, stem };
-  }
 
-  /* ---------- 规则库：谁命中好就用谁 ---------- */
-  const RULES = {
-    /* R1 原生 radio / checkbox，按 name 分组 */
-    inputs() {
-      const boxes = [...document.querySelectorAll(RADIO)].filter((i) => vis(i) || vis(i.closest('label,li,div')));
-      if (!boxes.length) return [];
-      const byName = new Map();
-      for (const b of boxes) {
-        const key = b.name || (b.closest('[class*=question],[class*=item],fieldset') || document.body).className;
-        if (!byName.has(key)) byName.set(key, []);
-        byName.get(key).push(b);
-      }
-      const out = [];
-      for (const arr of byName.values()) {
-        if (arr.length < 2) continue;
-        const opts = arr.map((n, i) => {
-          const label = n.closest('label') || (n.id ? document.querySelector('label[for="' + n.id + '"]') : null) || n.parentElement;
-          return mkOption(n, label, i);
-        });
-        out.push(mkQuestion(lcaOf(opts.map((o) => o.label || o.node)), opts, 'input'));
-      }
-      return out;
-    },
-
-    /* R2 题干卡片：所有选项共用同一个 name（很多考试系统这样写）时，按 DOM 层级切题。
-     * 从选项往上找，找到"这一层已有 ≥2 个选项、再上一层就混进别的题"的那个容器。 */
-    cards() {
-      const boxes = [...document.querySelectorAll(RADIO)].filter((i) => vis(i) || vis(i.closest('label,li,div')));
-      if (boxes.length < 2) return [];
-      const hostOf = (b) => {
-        let el = b.parentElement;
-        let best = null;
-        let guard = 0;
-        while (el && guard < 10) {
-          const here = el.querySelectorAll(RADIO).length;
-          if (here >= 2 && here <= 12) {
-            if (!best) best = el;                                  // 最深的"能装下一道题"的容器
-            const up = el.parentElement ? el.parentElement.querySelectorAll(RADIO).length : 0;
-            if (up > here) return el;                              // 再往上就混进别的题了
-          }
-          el = el.parentElement;
-          guard++;
-        }
-        return best || b.parentElement;
-      };
-      const groups = new Map();
-      for (const b of boxes) {
-        const host = hostOf(b);
-        if (!host) continue;
-        if (!groups.has(host)) groups.set(host, []);
-        groups.get(host).push(b);
-      }
-      const out = [];
-      for (const [host, arr] of groups) {
-        if (arr.length < 2 || arr.length > 12) continue;
-        const opts = arr.map((n, i) => {
-          const label = n.closest('label') || (n.id ? document.querySelector('label[for="' + n.id + '"]') : null) || n.parentElement;
-          return mkOption(n, label, i);
-        });
-        out.push(mkQuestion(host, opts, 'input'));
-      }
-      return out;
-    },
-
-    /* R3 容器 + 选项子节点（div/li 型） */
-    container() {
-      const cands = [...document.querySelectorAll('[class*=option],[class*=choice],[class*=answer-item],[class*=opt-item],[class*=ques-item]')].filter(vis);
-      const groups = new Map();
-      for (const el of cands) { const p = el.parentElement; if (!p) continue; if (!groups.has(p)) groups.set(p, []); groups.get(p).push(el); }
-      const out = [];
-      for (const [p, arr] of groups) {
-        if (arr.length < 2 || arr.length > 8) continue;
-        if (p.querySelector(RADIO)) continue;
-        if (arr.some((el) => el.tagName === 'INPUT' || el.querySelector(RADIO))) continue;
-        out.push(mkQuestion(lcaOf(arr), arr.map((n, i) => mkOption(n, n, i)), 'node'));
-      }
-      return out;
-    },
-
-    /* R3 ARIA 角色（role=radio / radiogroup），canvas 或框架组件常见 */
-    aria() {
-      const items = [...document.querySelectorAll('[role=radio],[role=checkbox]')].filter(vis);
-      if (!items.length) return [];
-      const byGroup = new Map();
-      for (const el of items) {
-        const g = el.closest('[role=radiogroup],[role=group],[class*=question],[class*=item]') || el.parentElement;
-        if (!byGroup.has(g)) byGroup.set(g, []);
-        byGroup.get(g).push(el);
-      }
-      const out = [];
-      for (const [g, arr] of byGroup) {
-        if (arr.length < 2) continue;
-        out.push(mkQuestion(lcaOf(arr) || g, arr.map((n, i) => mkOption(n, n, i)), 'aria'));
-      }
-      return out;
-    },
-
-    /* R4 纯文本选项：兄弟节点以 A. / B、 / C) 开头，零 DOM 特征也能吃 */
-    textRows() {
-      const leaves = [...document.querySelectorAll('div,li,p,span,td,label')].filter((el) => vis(el) && el.querySelectorAll('*').length <= 2);
-      const byParent = new Map();
-      for (const el of leaves) {
-        const m = txt(el).match(/^\s*([A-H])\s*[.\u3001\)\uff09]\s*\S/);
-        if (!m) continue;
-        const p = el.parentElement;
-        if (!p) continue;
-        if (!byParent.has(p)) byParent.set(p, []);
-        byParent.get(p).push({ el, letter: m[1] });
-      }
-      const out = [];
-      for (const [p, arr] of byParent) {
-        if (arr.length < 2) continue;
-        arr.sort((a, b) => a.letter.charCodeAt(0) - b.letter.charCodeAt(0));
-        const opts = arr.map((a) => mkOption(a.el, a.el, 0, a.letter));
-        out.push(mkQuestion(lcaOf(arr.map((a) => a.el)), opts, 'text-node'));
-      }
-      return out;
-    },
-
-    /* R5 表格型：一张表 = 一道题，每行（或每格）一个选项 */
-    rows() {
-      const out = [];
-      for (const table of [...document.querySelectorAll('table')].filter(vis)) {
-        const trs = [...table.querySelectorAll('tr')].filter(vis);
-        if (trs.length < 2) continue;
-        const first = [];
-        for (const tr of trs) {
-          const cell = [...tr.children].filter(vis)[0];
-          if (cell) first.push(cell);
-        }
-        if (first.length >= 2 && first.every((c) => /^\s*[A-H]\s*[.\u3001\)\uff09]/.test(txt(c)))) {
-          out.push(mkQuestion(table, first.map((c, i) => mkOption(c, c, i)), 'row'));
-          continue;
-        }
-        const radios = [...table.querySelectorAll(RADIO)].filter(vis);
-        if (radios.length >= 2) out.push(mkQuestion(table, radios.map((n, i) => mkOption(n, n.closest('label') || n.parentElement, i)), 'row'));
-      }
-      return out;
-    }
-  };
-
-  /* ---------- 打分：题干是否干净、选项是否完整、覆盖多少题 ---------- */
-  function scoreQuestions(qs) {
-    if (!qs || !qs.length) return -1;
-    let s = 0;
-    for (const q of qs) {
-      if (q.options.length >= 2) s += 10; else s -= 25;
-      s += q.options.filter((o) => o.text && o.text.length).length * 2;
-      if (q.stem && q.stem.length >= 4) s += 6;
-      if (q.stem && q.stem.length > 400) s -= 4;
-      if (q.options.some((o) => o.text && q.stem && q.stem.includes(o.text))) s -= 5;
-      if (q.options.every((o) => o.text && o.text.length <= 220)) s += 2;
-    }
-    s += Math.min(qs.length, 25) * 2;
-    if (qs.length > 80) s -= 20;
-    return s;
-  }
-
-  /* ---------- 自校准：多规则投票，最优方案缓存到 storage ---------- */
-  function pageSignature() {
-    const parts = [document.querySelectorAll(RADIO).length, document.querySelectorAll('[role=radio],[role=checkbox]').length, document.querySelectorAll('textarea').length];
-    const cls = [...document.querySelectorAll('[class]')].slice(0, 400).map((e) => String(e.className)).join('|');
-    let h = 0;
-    for (let i = 0; i < cls.length; i += 7) h = (h * 31 + cls.charCodeAt(i)) | 0;
-    return parts.join('-') + '-' + h;
-  }
-  async function readPlan() {
-    try { const r = await chrome.storage.local.get('autoPlan'); return r && r.autoPlan; } catch (e) { return null; }
-  }
-  async function writePlan(p) { try { await chrome.storage.local.set({ autoPlan: p }); } catch (e) {} }
-
-  async function calibrate(force) {
-    const sig = pageSignature();
-    const cached = await readPlan();
-    if (!force && cached && cached.sig === sig) return cached;
-    const trials = Object.keys(RULES).map((id) => {
-      let qs = [];
-      try { qs = RULES[id]() || []; } catch (e) { qs = []; }
-      return { id, qs, score: scoreQuestions(qs) };
-    }).sort((a, b) => b.score - a.score);
-    const best = trials[0];
-    const plan = { rule: best.id, score: best.score, sig, at: Date.now(), all: trials.map((t) => t.id + ':' + t.score) };
-    await writePlan(plan);
-    console.log(TAG, 'calibrate ->', plan);
-    return plan;
-  }
-
-  let PLAN = null;
-
-  /** 把填空题（有输入框、没有选项）补进来 */
-  function withTextQuestions(list) {
-    const out = list.slice();
-    const seen = new Set(out.map((q) => q.host));
-    const inputs = [...document.querySelectorAll('textarea,input[type=text],input:not([type]),[contenteditable=true]')].filter(vis);
-    for (const el of inputs) {
-      const host = el.closest('[class*=question],[class*=item],fieldset,li,tr,div') || el.parentElement;
-      if (!host || seen.has(host)) continue;
-      if (host.querySelector(RADIO)) continue;
-      seen.add(host);
-      out.push({ host, options: [], mode: 'text', stem: cleanStem(txt(host)).slice(0, 600) });
-    }
     out.sort((a, b) => {
-      if (a.host === b.host) return 0;
-      const rel = a.host.compareDocumentPosition(b.host);
-      if (rel & 4) return -1;
-      if (rel & 2) return 1;
+      if (a.el === b.el) return 0;
+      const p = a.el.compareDocumentPosition(b.el);
+      if (p & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+      if (p & Node.DOCUMENT_POSITION_PRECEDING) return 1;
       return 0;
     });
     return out;
   }
 
-  /** 五条规则全跑一遍，按 host 去重合并（父/子容器只留分数高的那个） */
-  function combine() {
-    const items = [];
-    for (const id of Object.keys(RULES)) {
-      let qs = [];
-      try { qs = RULES[id]() || []; } catch (e) { qs = []; }
-      for (const q of qs) {
-        const s = scoreQuestions([q]);
-        if (s >= 10) items.push(Object.assign({}, q, { ruleId: id, score: s }));
+  /* ============================================================
+   * 3. LCA 切题：相邻原子求最近公共祖先，规模突变处断开
+   * ============================================================ */
+  function lca(a, b) {
+    if (!a || !b) return null;
+    if (a.contains(b)) return a;
+    if (b.contains(a)) return b;
+    let n = a.parentElement;
+    while (n) {
+      if (n.contains(b)) return n;
+      n = n.parentElement;
+    }
+    return document.documentElement;
+  }
+
+  function segmentAtoms(atoms) {
+    if (!atoms.length) return [];
+    const counts = new Map();
+    for (const a of atoms) {
+      let n = a.el.parentElement;
+      let d = 0;
+      while (n && d < 16) {
+        counts.set(n, (counts.get(n) || 0) + 1);
+        n = n.parentElement;
+        d += 1;
       }
     }
-    items.sort((a, b) => b.score - a.score);
-    const kept = [];
-    for (const it of items) {
-      const dup = kept.some((k) => k.host === it.host || (k.host.contains && k.host.contains(it.host)) || (it.host.contains && it.host.contains(k.host)));
-      if (!dup) kept.push(it);
+    const segs = [];
+    let cur = [atoms[0]];
+    let segMax = 0;
+    for (let i = 1; i < atoms.length; i += 1) {
+      const L = lca(atoms[i - 1].el, atoms[i].el);
+      const c = (L && counts.get(L)) || 0;
+      if (segMax === 0) {
+        segMax = c;
+      } else if (c > segMax) {
+        // 这段的公共祖先突然变大 = 越过了题目边界
+        segs.push(cur);
+        cur = [];
+        segMax = 0;
+      } else {
+        segMax = Math.max(segMax, c);
+      }
+      cur.push(atoms[i]);
     }
-    return kept;
+    segs.push(cur);
+    return segs;
   }
 
-  function scan(qs) {
-    if (qs) return withTextQuestions(qs);
-    return withTextQuestions(combine());
+  function insideAny(node, regions) {
+    for (const r of regions) {
+      if (r && r.contains && r !== node && r.contains(node)) return true;
+    }
+    return false;
   }
 
-  /* ---------- 询问模型：只要答案，解析那部分不要 ---------- */
+  /** 题干 = 容器里"第一个选项之前"的全部文本。位置切片，不做字符串删除 */
+  function stemBefore(host, regions, firstEl) {
+    const buf = [];
+    if (host) {
+      try {
+        const w = document.createTreeWalker(host, NodeFilter.SHOW_TEXT, null);
+        let n = w.nextNode();
+        while (n) {
+          if (insideAny(n, regions)) break;
+          const v = String(n.nodeValue || '');
+          if (v.trim()) buf.push(v);
+          n = w.nextNode();
+        }
+      } catch (e) { /* ignore */ }
+    }
+    let s = cleanStem(buf.join(' '));
+    if (s && s.length >= 2) return { stem: s, from: 'slice' };
+
+    let n = host;
+    for (let i = 0; i < 3 && n; i += 1) {
+      const sib = n.previousElementSibling;
+      const t = sib ? cleanStem(rawTxt(sib)) : '';
+      if (t && t.length >= 4) return { stem: t, from: 'sib' };
+      n = n.parentElement;
+    }
+
+    const whole = cleanStem(rawTxt(host));
+    const own = cleanStem(rawTxt(firstEl));
+    let t = whole;
+    if (own && t.includes(own)) t = t.replace(own, ' ');
+    return { stem: oneLine(t).slice(0, 1200), from: 'fallback' };
+  }
+
+  function optionRaw(atom) {
+    const r = atom.region;
+    if (r) {
+      const n = r.querySelectorAll(SEL_INPUT).length + r.querySelectorAll(ROLE_SEL).length;
+      if (n <= 1) {
+        const t = txt(r);
+        if (t) return t;
+      }
+    }
+    let s = '';
+    let n = atom.el.nextSibling;
+    while (n && s.length < 160) {
+      s += ' ' + (n.textContent || '');
+      n = n.nextSibling;
+    }
+    if (s.trim()) return oneLine(s);
+    const p = atom.el.parentElement;
+    if (p && p.querySelectorAll(SEL_INPUT).length <= 1) return txt(p);
+    return '';
+  }
+
+  function letterOf(atom, raw) {
+    const m = String(raw || '').match(/^\s*([A-H])\s*[.、)）:：]/);
+    if (m) return m[1];
+    const v = atom.el && atom.el.value != null ? String(atom.el.value).trim() : '';
+    if (/^[A-H]$/i.test(v)) return v.toUpperCase();
+    const id = atom.el && atom.el.id ? String(atom.el.id) : '';
+    const m2 = id.match(/(?:^|[^A-Za-z])([A-H])$/);
+    if (m2) return m2[1];
+    return '';
+  }
+
+  function buildQuestion(seg) {
+    let host = seg[0].el;
+    for (let i = 1; i < seg.length; i += 1) {
+      host = lca(host, seg[i].el) || host;
+    }
+    if (seg.length === 1) host = seg[0].region || seg[0].el.parentElement || seg[0].el;
+
+    const regions = seg.map((a) => a.region).filter(Boolean);
+    const info = stemBefore(host, regions, seg[0].el);
+    if (!info.stem || info.stem.length < 2) return null;
+
+    const options = [];
+    for (const a of seg) {
+      const raw = optionRaw(a);
+      const text = cleanOption(raw);
+      if (!text || !/[\u4e00-\u9fa5A-Za-z0-9]/.test(text)) continue;
+      options.push({
+        text,
+        srcLetter: letterOf(a, raw),
+        // 只有真正的 <input> 才当 input 用；role/文本原子的"选项节点"是 div 自身
+        input: a.el && a.el.tagName === 'INPUT' ? a.el : null,
+        node: a.el,
+        region: a.region
+      });
+    }
+    if (options.length < 2) return null;
+
+    const uniq = [];
+    for (const o of options) {
+      if (uniq.some((x) => x.text === o.text)) continue;
+      uniq.push(o);
+    }
+    if (uniq.length < 2) return null;
+    uniq.forEach((o, i) => { o.letter = String.fromCharCode(65 + i); });
+
+    const mode = seg.some((a) => a.kind === 'check') ? 'multi' : 'single';
+    const flat = info.stem + '\u0001' + uniq.map((o) => o.text).join('\u0002');
+    return { id: hash8(flat), stem: info.stem, options: uniq, host, mode, from: info.from, index: 0 };
+  }
+
+  /* ============================================================
+   * 3.5 结构规则：让模型看一次简化结构树，产出可复用的选择器
+   *     只在 LCA 认不出来、或题干明显脏的时候用；现场自验通过才缓存
+   * ============================================================ */
+  const SITE_KEY = 'siteMap';
+
+  function outline(limit) {
+    const lines = [];
+    const max = limit || 700;
+    const walk = (el, depth) => {
+      if (!el || lines.length >= max || depth > 9) return;
+      const tag = String(el.tagName || '').toLowerCase();
+      if (/^(script|style|svg|path|noscript|iframe|link|meta)$/.test(tag)) return;
+      let own = '';
+      for (const n of el.childNodes) if (n.nodeType === 3) own += ' ' + n.nodeValue;
+      own = oneLine(own);
+      let hasField = false;
+      try { hasField = Boolean(el.querySelector(':scope > input, :scope > textarea, :scope > select')); } catch (e) { /* ignore */ }
+      const cls = String(el.className || '').trim().split(/\s+/).filter(Boolean).slice(0, 3).join('.');
+      const role = el.getAttribute ? el.getAttribute('role') : '';
+      if (own || hasField || el.id || cls || role) {
+        lines.push(
+          '  '.repeat(depth) + tag +
+          (el.id ? '#' + el.id : '') +
+          (cls ? '.' + cls : '') +
+          (role ? '[role=' + role + ']' : '') +
+          (hasField ? ' <field>' : '') +
+          (own ? ' : ' + own.slice(0, 50) : '')
+        );
+      }
+      for (const c of el.children) walk(c, depth + 1);
+    };
+    walk(document.body, 0);
+    return lines.join('\n');
+  }
+
+  const STRUCT_SYSTEM = [
+    '你是网页结构分析器。输入是一个页面的缩进结构树（标签#id.class[role] <field> : 文本）。',
+    '这个页面上有多道选择题。请给出一组 CSS 选择器，用来稳定定位每道题。',
+    '只输出 JSON：{"qSel":"","stemSel":"","optSel":"","cardSel":""}',
+    'qSel 匹配到的每一个元素必须正好是一道题（不要把整卷、也不要单个选项当成题）；',
+    'stemSel 在每道题内部匹配题干文本；optSel 在每道题内部匹配选项（数量 2~8）。',
+    '优先用 class / 属性，不要用 nth-child 这类依赖位置的写法。确定不了的字段留空字符串。'
+  ].join('\n');
+
+  function safeQuery(root, sel) {
+    try { return root.querySelector(sel); } catch (e) { return null; }
+  }
+
+  function scanByRule(rule) {
+    if (!rule || !rule.qSel) return [];
+    let hosts = [];
+    try { hosts = Array.from(document.querySelectorAll(rule.qSel)); } catch (e) { return []; }
+    if (!hosts.length || hosts.length > 400) return [];
+    const out = [];
+    for (const h of hosts) {
+      if (!vis(h)) continue;
+      const stemEl = rule.stemSel ? safeQuery(h, rule.stemSel) : null;
+      const stem = cleanStem(stemEl ? rawTxt(stemEl) : '');
+      if (!stem || stem.length < 2) continue;
+      let nodes = [];
+      try { nodes = rule.optSel ? Array.from(h.querySelectorAll(rule.optSel)) : []; } catch (e) { nodes = []; }
+      if (!nodes.length) continue;
+      const options = [];
+      for (const el of nodes) {
+        const inp = el.tagName === 'INPUT' ? el : el.querySelector('input[type=radio],input[type=checkbox]');
+        const raw = txt(el) || (inp ? txt(inp.parentElement) : '');
+        const text = cleanOption(raw);
+        if (!text) continue;
+        options.push({
+          text,
+          srcLetter: letterOf({ el: inp || el }, raw),
+          input: inp || null,
+          node: inp || el,
+          region: el
+        });
+      }
+      if (options.length < 2 || options.length > 12) continue;
+      const uniq = [];
+      for (const o of options) if (!uniq.some((x) => x.text === o.text)) uniq.push(o);
+      if (uniq.length < 2) continue;
+      uniq.forEach((o, i) => { o.letter = String.fromCharCode(65 + i); });
+      out.push({
+        id: hash8(stem + '\u0001' + uniq.map((o) => o.text).join('\u0002')),
+        stem,
+        options: uniq,
+        host: h,
+        mode: uniq.some((o) => o.input && o.input.type === 'checkbox') ? 'multi' : 'single',
+        from: 'rule',
+        index: 0
+      });
+      if (out.length >= 300) break;
+    }
+    return out;
+  }
+
+  async function loadSiteRule() {
+    try {
+      const key = location.origin + location.pathname;
+      const r = await chrome.storage.local.get(SITE_KEY);
+      const map = (r && r[SITE_KEY]) || {};
+      const hit = map[key];
+      if (hit && hit.rule && hit.n) { state.siteRule = hit.rule; return hit.rule; }
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  async function saveSiteRule(rule, n) {
+    try {
+      const key = location.origin + location.pathname;
+      const r = await chrome.storage.local.get(SITE_KEY);
+      const map = (r && r[SITE_KEY]) || {};
+      map[key] = { rule, n, at: Date.now() };
+      const keys = Object.keys(map);
+      if (keys.length > 20) {
+        keys.sort((a, b) => (map[a].at || 0) - (map[b].at || 0));
+        for (const k of keys.slice(0, keys.length - 20)) delete map[k];
+      }
+      await chrome.storage.local.set({ [SITE_KEY]: map });
+    } catch (e) { /* ignore */ }
+  }
+
+  /** 让模型看一次结构树、产出选择器规则；现场自验通过才缓存 */
+  async function learn(force) {
+    if (!force) {
+      const cached = await loadSiteRule();
+      if (cached) return { rule: cached, cached: true, n: state.stats.detected };
+    }
+    const tree = outline();
+    if (!tree) throw new Error('页面结构为空');
+    let raw = '';
+    try {
+      raw = await ask('页面结构树：\n' + tree, { system: STRUCT_SYSTEM });
+    } catch (e) {
+      throw new Error('结构请求失败：' + e.message);
+    }
+    const rule = pickJson(raw);
+    if (!rule || !rule.qSel) throw new Error('模型没有给出可用选择器');
+    const before = state.siteRule;
+    state.siteRule = rule;
+    const qs = scanByRule(rule);
+    if (!qs.length) {
+      state.siteRule = before;
+      throw new Error('模型给的选择器在本页验不过（匹配 0 题），已回退 LCA');
+    }
+    await saveSiteRule(rule, qs.length);
+    return { rule, cached: false, n: qs.length };
+  }
+
+  /** 填空 / 简答：没有选项原子，靠"输入框 + 前面的题干"配对 */
+  function collectTextQuestions(taken) {
+    const out = [];
+    const fields = document.querySelectorAll('textarea, input[type=text], input[type=number], input:not([type])');
+    for (const el of fields) {
+      if (!vis(el) || ours(el) || el.readOnly || el.disabled) continue;
+      const ph = String(el.getAttribute('placeholder') || '');
+      if (/搜索|查找|search|filter/i.test(ph)) continue;
+      const host = el.closest('div,li,section,td,p,dd') || el.parentElement;
+      if (!host) continue;
+      if (taken.some((q) => q.host && (q.host === host || q.host.contains(el) || el.contains(q.host)))) continue;
+      const info = stemBefore(host, [el.closest('label') || el], el);
+      if (!info.stem || info.stem.length < 4) continue;
+      out.push({
+        id: hash8(info.stem + '\u0001text'),
+        stem: info.stem,
+        options: [],
+        host,
+        mode: 'text',
+        from: info.from,
+        field: el,
+        index: 0
+      });
+      if (out.length >= 40) break;
+    }
+    return out;
+  }
+
+  function scan() {
+    state.includeHidden = decideHidden();
+    let qs = [];
+    if (state.siteRule) {
+      qs = scanByRule(state.siteRule);
+      if (!qs.length) state.siteRule = null;   // 规则失效（页面改版）→ 退回 LCA
+    }
+    if (!qs.length) {
+      const atoms = collectAtoms();
+      const segs = segmentAtoms(atoms);
+      for (const s of segs) {
+        const q = buildQuestion(s);
+        if (q) qs.push(q);
+      }
+    }
+    const extra = collectTextQuestions(qs);
+    const all = qs.concat(extra);
+    // 按文档位置重排：填空/简答要回到它在页面上的真实顺序，
+    // 否则批量请求的 i 与页面顺序错位，答案会张冠李戴。
+    all.sort((a, b) => {
+      const x = a.host || (a.field && a.field.parentElement);
+      const y = b.host || (b.field && b.field.parentElement);
+      if (!x || !y || x === y) return 0;
+      const p = x.compareDocumentPosition(y);
+      if (p & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
+      if (p & Node.DOCUMENT_POSITION_PRECEDING) return 1;
+      return 0;
+    });
+    // 同一份卷子里出现完全相同的题时，按出现次序给 id 加后缀：
+    // 既不破坏重跑时的断点续传，也不会把两道同题当成一道
+    const seenId = new Map();
+    for (const q of all) {
+      const n = (seenId.get(q.id) || 0) + 1;
+      seenId.set(q.id, n);
+      if (n > 1) q.id = q.id + '#' + n;
+    }
+    all.forEach((q, i) => { q.index = i + 1; });
+
+    let visible = 0;
+    for (const el of document.querySelectorAll(SEL_INPUT + ',' + ROLE_SEL)) if (visStrict(el)) visible += 1;
+    state.stats.detected = all.length;
+    state.stats.visible = visible;
+    state.stats.hiddenQ = all.filter((q) => !q.options.some((o) => o.node && visStrict(o.node))).length;
+    state.stats.textQ = extra.length;
+    return all;
+  }
+
+  /* ============================================================
+   * 4. 台账：qid → 已答，重跑从断点续
+   * ============================================================ */
+  const LEDGER_KEY = 'autoLedger';
+
+  async function ledgerLoad() {
+    const key = location.origin + location.pathname;
+    try {
+      const r = await chrome.storage.local.get(LEDGER_KEY);
+      const all = (r && r[LEDGER_KEY]) || {};
+      return { key, all, cur: all[key] || { qids: {}, at: 0, total: 0 } };
+    } catch (e) {
+      return { key, all: {}, cur: { qids: {}, at: 0, total: 0 } };
+    }
+  }
+
+  async function ledgerSave(L) {
+    if (!L || !L.key) return;
+    try {
+      L.cur.at = Date.now();
+      L.cur.total = Math.max(L.cur.total || 0, state.stats.detected || 0);
+      L.all[L.key] = L.cur;
+      const keys = Object.keys(L.all);
+      if (keys.length > 30) {
+        keys.sort((a, b) => (L.all[a].at || 0) - (L.all[b].at || 0));
+        for (const k of keys.slice(0, keys.length - 30)) delete L.all[k];
+      }
+      await chrome.storage.local.set({ [LEDGER_KEY]: L.all });
+    } catch (e) { /* 无 storage（自测页）忽略 */ }
+  }
+
+  function answeredLive(q) {
+    if (!q) return false;
+    if (q.mode === 'text') return Boolean(q.field && String(q.field.value || '').trim());
+    if (!q.options.length) return false;
+    return q.options.some((o) => selected(o));
+  }
+
+  /* ============================================================
+   * 5. 模型：只回语义答案
+   * ============================================================ */
   const AUTO_SYSTEM = [
-    '你是答题内核。输入是从考试页面直接抓下来的题目（已去掉页面按钮、题号、分值等无关内容）。',
+    '你是答题内核。输入是从考试页面抓下来的题目（已去掉页面按钮、题号、分值等无关内容）。',
     '只输出一个 JSON 对象，不要 Markdown、不要代码块围栏、不要任何解释或解析。',
     '格式：{"answers":[{"i":1,"answer":["B"],"answerText":"","confidence":0.9}]}',
     '规则：',
     '1. i 与输入题目的 i 一一对应，一道都不能漏、不能多、不能换序。',
-    '2. 单选题 answer 只放 1 个字母；多选题放全部正确字母；判断题用选项里「正确 / 错误」对应的字母。',
+    '2. 单选题 answer 只放 1 个字母；多选题放全部正确字母；判断题用「正确 / 错误」对应的字母。',
     '3. 填空题、简答题把最终答案写进 answerText，不写过程、不写「答案：」前缀。',
     '4. 字母必须是输入里真实存在的选项字母；字母定不下来但知道内容时，把内容写进 answerText。',
     '5. confidence 是 0~1 的小数；不确定也给最可能的答案，把 confidence 写低。'
@@ -462,13 +667,18 @@
     const o = opts || {};
     return new Promise((resolve, reject) => {
       let port;
-      try { port = chrome.runtime.connect({ name: 'ai-souti-llm' }); } catch (e) { reject(new Error('扩展上下文不可用')); return; }
+      try {
+        port = chrome.runtime.connect({ name: 'ai-souti-llm' });
+      } catch (e) {
+        reject(new Error('扩展上下文不可用'));
+        return;
+      }
       let full = '';
       let settled = false;
       const finish = (fn, value) => {
         if (settled) return;
         settled = true;
-        try { port.disconnect(); } catch (e) {}
+        try { port.disconnect(); } catch (e) { /* ignore */ }
         fn(value);
       };
       port.onMessage.addListener((m) => {
@@ -480,7 +690,8 @@
       if (port.onDisconnect) port.onDisconnect.addListener(() => finish(resolve, full));
       port.postMessage({
         type: 'ask',
-        text: (o.bare ? '' : AUTO_SYSTEM + '\n\n') + text,
+        text: String(text || ''),
+        image: o.image || undefined,
         purpose: 'auto',
         system: o.system || AUTO_SYSTEM,
         search: o.search === true
@@ -488,30 +699,27 @@
     });
   }
 
-  /** 从模型输出里抠 JSON：容忍 ```json 围栏、前后废话、中文引号、尾逗号 */
   function pickJson(raw) {
     const text = String(raw || '').trim();
     if (!text) return null;
     const fenced = text.replace(/^```[a-zA-Z]*\s*/, '').replace(/```\s*$/, '').trim();
     for (const body of fenced === text ? [text] : [fenced, text]) {
-      try { return JSON.parse(body); } catch (e) {}
+      try { return JSON.parse(body); } catch (e) { /* next */ }
       const a = body.indexOf('{');
       const b = body.lastIndexOf('}');
       if (a >= 0 && b > a) {
         const block = body.slice(a, b + 1);
-        try { return JSON.parse(block); } catch (e) {}
-        try { return JSON.parse(block.replace(/[\u201c\u201d]/g, '"').replace(/,\s*([}\]])/g, '$1')); } catch (e) {}
-      }
-      const c = body.indexOf('[');
-      const d = body.lastIndexOf(']');
-      if (c >= 0 && d > c) {
-        try { return JSON.parse(body.slice(c, d + 1)); } catch (e) {}
+        try { return JSON.parse(block); } catch (e) { /* next */ }
+        try {
+          const fixed = block.replace(/[\u201c\u201d]/g, '"').replace(/,\s*([}\]])/g, '$1');
+          return JSON.parse(fixed);
+        } catch (e) { /* next */ }
       }
     }
     return null;
   }
 
-  const toLetters = (v) => {
+  function toLetters(v) {
     const arr = Array.isArray(v) ? v : [v];
     const out = [];
     for (const item of arr) {
@@ -521,42 +729,23 @@
       }
     }
     return out.slice(0, 8);
-  };
+  }
 
-  /** 一条答案归一化：字母 + 文本 + 置信度。reason/解析一律丢掉 —— 答题用不到 */
   function normAnswer(o) {
     const it = o || {};
     return {
-      letters: toLetters(it.answer != null ? it.answer : (it.letters != null ? it.letters : it.key)),
+      letters: toLetters(it.answer != null ? it.answer : it.letters != null ? it.letters : it.key),
       text: String(it.answerText || it.answer_text || it.text || '').trim().slice(0, 400),
+      point: Array.isArray(it.point) && it.point.length === 2 ? it.point.map(Number) : null,
       confidence: Number(it.confidence != null ? it.confidence : it.conf) || 0
     };
   }
 
-  function parseAnswer(raw) {
-    const o = pickJson(raw);
-    if (o) {
-      if (Array.isArray(o)) return o.length ? normAnswer(o[0]) : normAnswer({});
-      if (Array.isArray(o.answers) && o.answers.length) return normAnswer(o.answers[0]);
-      return normAnswer(o);
-    }
-    // 纯文本兜底：只认「答案：B」或紧跟的字母串
-    const s = String(raw || '').trim();
-    const tail = s.replace(/[\s\S]*?(?:答案|answer)[:：]?\s*/i, '');
-    const m = tail.match(/[A-H](?:\s*[、,，/和与]?\s*[A-H]){0,7}/);
-    return {
-      letters: m ? [...new Set(m[0].match(/[A-H]/g))] : [],
-      text: tail.replace(/^[A-H](?:\s*[、,，/和与]?\s*[A-H]){0,7}\s*[。.:：]?\s*/, '').slice(0, 200),
-      confidence: 0.3
-    };
-  }
-
-  /** 批量答案：Map(i → {letters,text,confidence})，i 从 1 开始 */
   function parseBatch(raw, n) {
     const map = new Map();
     const put = (item, idx) => {
       if (!item || typeof item !== 'object') return;
-      let i = Number(item.i != null ? item.i : item.index != null ? item.index : item.id != null ? item.id : idx + 1);
+      let i = Number(item.i != null ? item.i : item.index != null ? item.index : idx + 1);
       if (!isFinite(i) || i < 1) i = idx + 1;
       if (n && i > n) i = n;
       map.set(i, normAnswer(item));
@@ -567,238 +756,481 @@
       else if (Array.isArray(o.answers)) o.answers.forEach(put);
       else if (Array.isArray(o.result)) o.result.forEach(put);
       else put(o, 0);
+      return map;
     }
-    if (!map.size && n === 1) map.set(1, parseAnswer(raw));
+    // 纯文本兜底：模型只回了 "1. B" 这种
+    const lines = String(raw || '').split(/[\n\r]+/);
+    for (const line of lines) {
+      const m = line.match(/(\d{1,3})\s*[.、:：)）]?\s*([A-H](?:\s*[,，、/]?\s*[A-H]){0,7})/);
+      if (m) put({ i: Number(m[1]), answer: m[2].match(/[A-H]/g) }, map.size);
+    }
     return map;
   }
 
-  /** 模型给的字母 → 这道题真实存在的选项；字母对不上就按选项文字模糊对齐 */
-  function hitOptions(q, ans) {
-    const opts = (q && q.options) || [];
-    if (!opts.length || !ans) return [];
-    const hits = [];
-    const add = (o) => { if (o && !hits.includes(o)) hits.push(o); };
-    for (const L of ans.letters || []) {
-      add(opts.find((o) => o.letter === L) || opts.find((o) => String(o.srcLetter || '').toUpperCase() === L));
-    }
-    if (!hits.length && ans.text) {
-      const t = contentKey(ans.text);
-      if (t) {
-        for (const o of opts) {
-          const ot = contentKey(o.text);
-          if (!ot) continue;
-          if (ot === t || (t.length >= 2 && (ot.includes(t) || t.includes(ot)))) add(o);
-        }
-      }
-    }
-    if (!hits.length && ans.text) {
-      const t = String(ans.text).trim();
-      if (/^(正确|对|是|√|✓|true|t|yes)$/i.test(t)) add(opts.find((o) => /^(正确|对|是|√|✓|true)/i.test(o.text)));
-      if (/^(错误|错|否|×|✗|false|f|no)$/i.test(t)) add(opts.find((o) => /^(错误|错|否|×|✗|false)/i.test(o.text)));
-    }
-    // 单选却给了多个字母：只认第一个，别把单选题做成多选
-    if (!isMulti(q) && hits.length > 1) return hits.slice(0, 1);
-    return hits;
-  }
-
-  /** 一屏题打包成一次请求：题号 i 从 1 开始 */
-  function batchPayload(qs) {
-    return JSON.stringify(qs.map((q, k) => {
-      const item = { i: k + 1, type: q.mode === 'text' ? 'blank' : isMulti(q) ? 'multi' : 'single' };
-      if (q.stem) item.stem = q.stem;
-      if (q.options.length) item.options = q.options.map((o) => o.letter + '. ' + o.text);
-      return item;
-    }));
-  }
-
-  /** 批量作答：一次请求拿回这一批的答案（失败由调用方回退逐题） */
-  async function solveBatch(qs) {
-    if (!qs.length) return new Map();
-    const raw = await ask(
-      '题目（JSON 数组，i 是题号）：\n' + batchPayload(qs) + '\n\n逐题作答，只返回 {"answers":[...]}。',
-      { search: state.search === true }
-    );
-    return parseBatch(raw, qs.length);
+  function batchPayload(items) {
+    const rows = items.map((it) => {
+      const q = it.q;
+      const row = {
+        i: it.i,
+        type: q.mode === 'multi' ? '多选' : q.mode === 'text' ? '填空' : '单选',
+        stem: q.stem
+      };
+      if (q.options.length) row.options = q.options.map((o) => o.letter + '. ' + o.text);
+      return row;
+    });
+    return '题目（JSON 数组，i 是题号）：\n' + JSON.stringify(rows) + '\n\n逐题作答，只输出 JSON 对象 {"answers":[...]}。';
   }
 
   async function askOne(q) {
-    const raw = await ask(
-      '题目（JSON 数组）：\n' + batchPayload([q]) + '\n\n只返回 {"answers":[{"i":1,"answer":[...],"answerText":"","confidence":0.9}]}。',
-      { search: state.search === true }
-    );
+    const letters = q.options.map((o) => o.letter + '. ' + o.text).join('\n');
+    const text = q.mode === 'text'
+      ? '题目：\n' + q.stem + '\n\n只填最终答案，输出 {"answers":[{"i":1,"answer":[],"answerText":"答案"}]}'
+      : '题目：\n' + q.stem + '\n\n选项（只能从这些字母里选）：\n' + letters +
+        '\n\n输出 {"answers":[{"i":1,"answer":["字母"],"answerText":"","confidence":0.8}]}';
+    const raw = await ask(text);
     const m = parseBatch(raw, 1);
-    return m.get(1) || parseAnswer(raw);
+    return m.get(1) || normAnswer({});
   }
 
-  /** 把答案落到页面上：字母优先，落不到用文本对齐，再不行填空 */
-  async function applyAnswer(q, ans) {
-    if (!ans) throw new Error('模型没有返回答案');
-    const floor = typeof state.minConfidence === 'number' ? state.minConfidence : 0.35;
-    if (ans.confidence && ans.confidence < floor) throw new Error('置信度低 (' + ans.confidence + ' < ' + floor + ')，跳过');
-    const hits = hitOptions(q, ans);
-    if (hits.length) {
-      let ok = 0;
-      for (const h of hits) {
-        const done = await pick(h);
-        if (done) ok++;
+  /* ============================================================
+   * 6. 落点：DOM 优先，失败单题升级到真实输入
+   * ============================================================ */
+  function selected(o) {
+    if (!o) return false;
+    if (o.input) return Boolean(o.input.checked);
+    const n = o.node;
+    if (!n) return false;
+    if (n.getAttribute && n.getAttribute('aria-checked') === 'true') return true;
+    if (n.getAttribute && n.getAttribute('aria-selected') === 'true') return true;
+    const cls = ' ' + String(n.className || '') + ' ' + String((o.region && o.region.className) || '') + ' ';
+    if (/([\s_-])(selected|checked|choosed|active|cur|on)([\s_-])/i.test(cls)) return true;
+    const st = getComputedStyle(n);
+    if (st.backgroundColor && st.backgroundColor !== 'rgba(0, 0, 0, 0)' && st.backgroundColor !== 'transparent') {
+      const p = (o.region && o.region.parentElement) || n.parentElement;
+      if (p) {
+        for (const sib of p.children) {
+          if (sib === n || sib === o.region) continue;
+          const s2 = getComputedStyle(sib);
+          if (s2.backgroundColor === st.backgroundColor) return false;
+        }
+        return true;
       }
-      if (!ok) throw new Error('点击后状态没有变化');
-      return { pick: hits.map((o) => o.letter), text: '' };
     }
-    const text = String(ans.text || '').trim();
-    if (text) {
-      const done = await answerText(text, state.how, q.host);
-      if (!done) throw new Error('没有找到可填写的输入框');
-      return { pick: [], text };
-    }
-    throw new Error('模型没有给出可用答案');
-  }
-
-  /* ---------- 执行层 + 校验 ---------- */
-  /**
-   * 坐标夹进浏览器内容区：一旦点/移到窗口外（任务栏、别的程序），
-   * 浏览器立刻失焦，页面就记一次切屏。宁可点偏，也不许出界。
-   */
-  function clampToViewport(pt) {
-    const r = contentRect();
-    const x = Math.round(Math.min(Math.max(Number(pt.x) || 0, r.x + 2), r.x + r.w - 3));
-    const y = Math.round(Math.min(Math.max(Number(pt.y) || 0, r.y + 2), r.y + r.h - 3));
-    return { x, y };
-  }
-
-  async function nativeOp(op) {
-    let payload = op;
-    if (op && (op.kind === 'move' || op.kind === 'click') && isFinite(op.x) && isFinite(op.y)) {
-      payload = Object.assign({}, op, clampToViewport(op));
-    }
-    const r = await chrome.runtime.sendMessage({ type: 'AI_SOUTI_AUTO_NATIVE', op: payload });
-    if (!r || !r.ok) throw new Error((r && r.error) || 'native bridge 未就绪');
-    return r;
-  }
-  /** CSS 像素 → 物理像素的系数（宿主进程是 DPI 感知的，接收物理坐标） */
-  async function ensureScale() {
-    if (state.scale > 0) return state.scale;
-    try {
-      const ping = await nativeOp({ kind: 'ping' });
-      if (ping && ping.screen && ping.screen.w && window.screen.width) {
-        state.scale = ping.screen.w / window.screen.width;
-      }
-    } catch (e) {}
-    if (!state.scale || !isFinite(state.scale)) state.scale = 1;
-    return state.scale;
-  }
-
-  function screenXY(el) {
-    const r = el.getBoundingClientRect();
-    const s = state.scale || 1;
-    const bw = (window.outerWidth - window.innerWidth) / 2;
-    const th = (window.outerHeight - window.innerHeight) - bw;
-    return {
-      x: Math.round((window.screenX + bw + r.left + r.width / 2) * s),
-      y: Math.round((window.screenY + th + r.top + r.height / 2) * s)
-    };
-  }
-
-  /** 落点抖动：不总是砸在正中心，偏到元素内部的随机一角（留边避免点空） */
-  function jitterPoint(el) {
-    const r = el.getBoundingClientRect();
-    const jx = r.width > 26 ? (Math.random() - 0.5) * r.width * 0.52 : 0;
-    const jy = r.height > 18 ? (Math.random() - 0.5) * r.height * 0.5 : 0;
-    return rectToScreen(r, jx, jy);
-  }
-  function rectToScreen(r, dx, dy) {
-    const s = state.scale || 1;
-    const bw = (window.outerWidth - window.innerWidth) / 2;
-    const th = (window.outerHeight - window.innerHeight) - bw;
-    return {
-      x: Math.round((window.screenX + bw + r.left + r.width / 2 + (dx || 0)) * s),
-      y: Math.round((window.screenY + th + r.top + r.height / 2 + (dy || 0)) * s)
-    };
-  }
-
-  /** 思考时长：跟题干长度、选项数挂钩，再乘一个对数正态抖动，避免整齐的等间距节奏 */
-  function thinkTime(stem, opts) {
-    const base = 5 + Math.min(String(stem || '').length, 500) / 42 + (opts || 0) * 0.8;
-    const gauss = () => (Math.random() + Math.random() + Math.random() - 1.5) / 1.5;
-    const k = Math.max(0.55, 1 + gauss() * 0.42);
-    return Math.round((base * k + Math.random() * 3) * 1000);
-  }
-
-  /* ---------- 无声回执：光标画图案 + 浏览器徽标 ---------- */
-  async function drawPath(pts, gap) {
-    try {
-      const ping = await nativeOp({ kind: 'ping' });
-      const x0 = ping.cursor.x, y0 = ping.cursor.y;
-      for (const [dx, dy] of pts) {
-        await nativeOp({ kind: 'move', x: Math.round(x0 + dx), y: Math.round(y0 + dy), steps: 3 });
-        await sleep(gap || 28);
-      }
-      await nativeOp({ kind: 'move', x: x0, y: y0, steps: 3 });
-    } catch (e) { /* 宿主没连上就静默 */ }
-  }
-
-  function circlePts(r, n) {
-    const out = [];
-    for (let i = 0; i <= (n || 12); i++) {
-      const a = (i / (n || 12)) * Math.PI * 2;
-      out.push([Math.cos(a) * r, Math.sin(a) * r]);
-    }
-    return out;
-  }
-
-  /** start=小圈；done=打勾；error=打叉；stop=横线。都是十几像素的小动作，看着就是手抖了一下 */
-  async function signal(kind) {
-    const mode = state.signal || 'cursor';    // cursor=光标+徽标 / badge=只徽标 / off=全关
-    if (mode === 'off' || mode === 'none') return;
-    if (mode !== 'badge' && !state.nativeDown) {
-    if (kind === 'start') await drawPath(circlePts(13, 12), 26);
-    else if (kind === 'done') await drawPath([[-10, 0], [-3, 7], [12, -9]], 34);
-    else if (kind === 'error') await drawPath([[-9, -9], [9, 9], [-9, 9], [9, -9]], 30);
-    else if (kind === 'stop') await drawPath([[-12, 0], [12, 0]], 40);
-    }
-    // 浏览器徽标：页面读不到，只有图标上看得到
-    try {
-      chrome.runtime.sendMessage({ type: 'AI_SOUTI_AUTO_STATE', state: kind }).catch(() => {});
-    } catch (e) {}
-  }
-
-  /** 自检：宿主通不通、这帧有没有题、模型配好没 —— 跑不动时先看这个 */
-  async function diagnose() {
-    const out = { frame: window.top === window ? 'top' : 'iframe' };
-    try { const p = await nativeOp({ kind: 'ping' }); out.native = 'ok ' + p.screen.w + 'x' + p.screen.h; }
-    catch (e) { out.native = 'FAIL: ' + e.message; }
-    try {
-      const qs = scan();
-      out.questions = qs.length;
-      out.options = qs[0] ? qs[0].options.length : 0;
-      out.stem = qs[0] ? String(qs[0].stem).slice(0, 40) : '';
-      out.mode = qs[0] ? qs[0].mode : '';
-    } catch (e) { out.questions = 'ERR ' + e.message; }
-    try { const s = await chrome.runtime.sendMessage({ type: 'AI_SOUTI_GET_SETTINGS' }); out.apiKey = s && s.hasKey ? 'yes' : 'NO KEY'; }
-    catch (e) { out.apiKey = '?'; }
-    console.log(TAG, '诊断', out);
-    try { await chrome.storage.local.set({ autoDiag: Object.assign({ at: Date.now(), url: location.href }, out) }); } catch (e) {}
-    return out;
-  }
-
-  /** 自动答题期间把面板收掉：屏幕上不留浮窗，答案不落进画面 */
-  function hideUI() {
-    try {
-      if (window.__aiSouti && window.__aiSouti.hide) { window.__aiSouti.hide(); return true; }
-    } catch (e) {}
     return false;
   }
 
-  /** 偶发的小动作：答题之间把光标拖一下再放手，别让它钉死原地 */
-  async function idleDrift() {
-    try {
-      const ping = await nativeOp({ kind: 'ping' });
-      const x = ping.screen.w, y = ping.screen.h;
-      await nativeOp({ kind: 'move', x: Math.round(x * (0.3 + Math.random() * 0.4)), y: Math.round(y * (0.35 + Math.random() * 0.3)), steps: 14 });
-    } catch (e) {}
+  function setChecked(input, want) {
+    if (!input) return false;
+    if (input.checked === want) return true;
+    try { input.click(); } catch (e) { /* ignore */ }
+    if (input.checked !== want) {
+      try {
+        const d = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked');
+        d.set.call(input, want);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+      } catch (e) { /* ignore */ }
+    }
+    return input.checked === want;
   }
 
-  /** 浏览器内容区在物理屏幕上的矩形（供区域截图 / 视觉兜底用） */
+  function applyOption(o) {
+    if (!o) return false;
+    const el = o.input || o.node;
+    if (!el) return false;
+    if (o.input && o.input.type === 'checkbox') return setChecked(o.input, true);
+    try { el.click(); } catch (e) { return false; }
+    return true;
+  }
+
+  function resolveOptions(q, a) {
+    const hits = [];
+    const by = new Map();
+    for (const o of q.options) {
+      if (o.letter) by.set(o.letter, o);
+      if (o.srcLetter) by.set(o.srcLetter, o);
+    }
+    for (const L of a.letters || []) {
+      const o = by.get(L);
+      if (o && !hits.includes(o)) hits.push(o);
+    }
+    if (!hits.length && a.text) {
+      const t = oneLine(a.text).toLowerCase();
+      let best = null;
+      let bs = 0;
+      for (const o of q.options) {
+        const s = sim(t, String(o.text).toLowerCase());
+        if (s > bs) { bs = s; best = o; }
+      }
+      if (best && bs >= 0.55) hits.push(best);
+    }
+    if (!hits.length && q.options.length === 2 && a.text) {
+      const t = oneLine(a.text);
+      if (/正确|对|是|true|√/i.test(t)) hits.push(q.options[0]);
+      else if (/错误|错|否|false|×/i.test(t)) hits.push(q.options[1]);
+    }
+    return q.mode === 'single' || q.mode === 'text' ? hits.slice(0, 1) : hits;
+  }
+
+  function note(q, okFlag, detail) {
+    state.log.push({ i: q.index, id: q.id, ok: okFlag, detail });
+  }
+
+  /**
+   * 组件常在点击后整块重渲染（innerHTML 一换，原来的节点就脱离文档了）。
+   * 拿着旧节点回读永远是"没选中"，所以这里必须按当前位置重新抓一次选项。
+   */
+  function rehydrate(q) {
+    if (!q.host || !q.host.isConnected) return false;
+    const atoms = collectAtoms().filter((a) => q.host.contains(a.el));
+    if (atoms.length < 2) return false;
+    const again = buildQuestion(atoms);
+    if (!again || again.options.length !== q.options.length) return false;
+    q.options = again.options;
+    return true;
+  }
+
+  async function applyAndVerify(q, o, idx, attempts) {
+    let cur = o;
+    for (let k = 0; k < attempts; k += 1) {
+      applyOption(cur);
+      await sleep(40 + Math.random() * 60);
+      // 节点被重渲染掉了：重新抓一份，再判断
+      if (!cur || !cur.node || !cur.node.isConnected) {
+        if (rehydrate(q) && q.options[idx]) cur = q.options[idx];
+      }
+      if (selected(cur)) return true;
+      if (k === 0) {
+        // 强序列：组件只认 pointerdown/mousedown 时补一次
+        const el = o.input || o.node;
+        const el2 = cur && (cur.input || cur.node);
+        try {
+          const r = el2.getBoundingClientRect();
+          const base = {
+            bubbles: true, cancelable: true, composed: true, view: window,
+            button: 0, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2
+          };
+          el2.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, base)));
+          el2.dispatchEvent(new MouseEvent('mousedown', base));
+          el2.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, base)));
+          el2.dispatchEvent(new MouseEvent('mouseup', base));
+          el2.dispatchEvent(new MouseEvent('click', base));
+        } catch (e) { /* ignore */ }
+        await sleep(60);
+        if (!cur || !cur.node || !cur.node.isConnected) {
+          if (rehydrate(q) && q.options[idx]) cur = q.options[idx];
+        }
+        if (selected(cur)) return true;
+      }
+    }
+    return false;
+  }
+
+  async function landText(q, a) {
+    const el = q.field;
+    if (!el || !a.text) return false;
+    const v = String(a.text).trim();
+    try {
+      const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const d = Object.getOwnPropertyDescriptor(proto, 'value');
+      d.set.call(el, v);
+      el.dispatchEvent(new Event('input', { bubbles: true }));
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    } catch (e) {
+      try { el.value = v; } catch (e2) { return false; }
+    }
+    await sleep(60);
+    return Boolean(String(el.value || '').trim());
+  }
+
+  async function escalate(q, target) {
+    if (!state.prefs.autoGui) return false;
+    if (!(await ensureNative())) return false;
+    const o = target || (q.options.length ? q.options[0] : null);
+    if (!o) return false;
+    if (!(await guiClick(o.input || o.node))) return false;
+    state.stats.escalated += 1;
+    await sleep(90);
+    return selected(o);
+  }
+
+  async function land(q, a) {
+    if (!a) {
+      state.failed.push({ i: q.index, id: q.id, err: 'no-answer' });
+      note(q, false, 'no-answer');
+      return false;
+    }
+    const minConf = Number(state.prefs.autoConfidence) || 0;
+    if (minConf > 0 && a.confidence && a.confidence < minConf) {
+      state.failed.push({ i: q.index, id: q.id, err: 'low-confidence' });
+      note(q, false, 'low-confidence ' + a.confidence);
+      return false;
+    }
+
+    if (q.mode === 'text') {
+      if (await landText(q, a)) {
+        state.solved += 1;
+        note(q, true, String(q.field.value || '').slice(0, 40));
+        return true;
+      }
+      state.failed.push({ i: q.index, id: q.id, err: 'text-write' });
+      note(q, false, 'text-write');
+      return false;
+    }
+
+    let hits = resolveOptions(q, a);
+    if (!hits.length) {
+      // 字母对不上：带明确字母表重问一次
+      try {
+        const again = await askOne(q);
+        hits = resolveOptions(q, again);
+      } catch (e) { /* ignore */ }
+    }
+    if (!hits.length) {
+      state.failed.push({ i: q.index, id: q.id, err: 'no-match' });
+      note(q, false, 'no-match ' + (a.letters || []).join(''));
+      return false;
+    }
+
+    let okAll = true;
+    for (const o of hits) {
+      const idx = q.options.indexOf(o);
+      let ok = await applyAndVerify(q, o, idx < 0 ? 0 : idx, 2);
+      if (!ok) {
+        state.stats.applyFail += 1;
+        ok = await escalate(q, q.options[idx] || o);
+      }
+      if (!ok) okAll = false;
+    }
+    if (!okAll) {
+      state.failed.push({ i: q.index, id: q.id, err: 'apply' });
+      note(q, false, 'apply');
+      return false;
+    }
+    state.solved += 1;
+    note(q, true, hits.map((o) => o.letter).join(''));
+    return true;
+  }
+
+  /* ============================================================
+   * 7. 驱动：作答 → 推进 → 停
+   * ============================================================ */
+  function thinkGap(q) {
+    const base = 420 + Math.min(String(q.stem || '').length, 400) * 2.2;
+    return Math.round(base * rnd(0.7, 1.35));
+  }
+
+  async function waitForeground(ms) {
+    const until = Date.now() + (ms || 180000);
+    while (document.hidden && Date.now() < until && !state.stop) await sleep(250);
+    return !document.hidden;
+  }
+
+  async function solveQuestions(qs, L) {
+    // 一题一面时页面只剩当前这一题，台账里"同题"很可能是上一道重复题，不能拿它拦
+    const stepMode = qs.length <= 1;
+    const todo = qs.filter((q) => {
+      if (!stepMode && state.runIds && state.runIds.has(q.id)) return false;
+      if (!stepMode && L && L.cur.qids[q.id]) return false;
+      if (answeredLive(q)) {
+        if (L) L.cur.qids[q.id] = 1;
+        return false;
+      }
+      return true;
+    });
+
+    const batch = clamp(Number(state.prefs.autoBatch) || 6, 1, 20);
+    if (!todo.length) return 0;
+    for (let i = 0; i < todo.length; i += batch) {
+      if (state.stop) break;
+      if (document.hidden && !(await waitForeground())) break;
+      const chunk = todo.slice(i, i + batch);
+      let map = new Map();
+      try {
+        state.stats.batch += 1;
+        const raw = await ask(batchPayload(chunk.map((q, k) => ({ i: k + 1, q }))));
+        map = parseBatch(raw, chunk.length);
+        if (!map.size) state.stats.parseFail += 1;
+      } catch (e) {
+        state.stats.parseFail += 1;
+        note({ index: 0, id: '' }, false, 'ask: ' + e.message);
+      }
+
+      for (let k = 0; k < chunk.length; k += 1) {
+        if (state.stop) break;
+        const q = chunk[k];
+        let a = map.get(k + 1);
+        if (!a || (!a.letters.length && !a.text)) {
+          state.stats.miss += 1;
+          try { a = await askOne(q); } catch (e) { a = null; }
+        }
+        const ok = await land(q, a);
+        if (ok) {
+          if (L) L.cur.qids[q.id] = 1;
+          if (state.runIds) state.runIds.add(q.id);
+        }
+        await sleep(Math.round(rnd(80, 260)));
+      }
+      if (!state.stop) await sleep(thinkGap(chunk[chunk.length - 1]));
+    }
+    return todo.length;
+  }
+
+  /**
+   * 换屏指纹：只看"文本开头 + 原子数 + 高度"。
+   * 不用 innerText（每次都要重排，一屏几十毫秒），textContent 够用且便宜。
+   * 判断题连着两道都是"正确/错误"时，靠选项文字会判成没换屏，所以必须带题干文本。
+   */
+  function pageSig() {
+    const nodes = document.querySelectorAll(SEL_INPUT).length;
+    let head = '';
+    if (document.body) {
+      const t = document.body.textContent || '';
+      head = t.replace(/\s+/g, ' ').slice(0, 400);
+    }
+    return [nodes, head, document.body ? document.body.scrollHeight : 0].join('|');
+  }
+
+  async function waitChange(before, ms) {
+    const until = Date.now() + (ms || 6000);
+    while (Date.now() < until) {
+      if (pageSig() !== before) return true;
+      await sleep(200);
+    }
+    return false;
+  }
+
+  function isDoneCell(el) {
+    const probe = (n) => {
+      const cls = ' ' + String(n.className || '') + ' ';
+      return /([\s_-])(done|answered|filled|finish|finished|complete|completed|ok|right)([\s_-])/i.test(cls);
+    };
+    if (probe(el)) return true;
+    for (const c of el.querySelectorAll('*')) if (probe(c)) return true;
+    if (el.getAttribute && /true/i.test(String(el.getAttribute('aria-checked') || el.getAttribute('data-done') || ''))) return true;
+    return false;
+  }
+
+  /** 答题卡：找一组纯数字格子，能判已答就按"下一个未答"跳 */
+  function findCard() {
+    const boxes = document.querySelectorAll('[class*=card],[class*=sheet],[class*=grid],[class*=nav],[class*=answer]');
+    for (const box of boxes) {
+      if (box.querySelector(SEL_INPUT)) continue;
+      if (!visStrict(box)) continue;
+      const cells = [];
+      for (const el of box.querySelectorAll('a,li,span,div,td,button')) {
+        if (el.children.length) continue;
+        if (!/^\s*\d{1,3}\s*$/.test(txt(el))) continue;
+        if (!visStrict(el)) continue;
+        cells.push({ el, done: isDoneCell(el) });
+      }
+      if (cells.length >= 8) return { box, cells };
+    }
+    return null;
+  }
+
+  /** 「下一题」类按钮：文字 / aria-label / title 三路匹配，交卷类一律排除 */
+  const NEXT_TEXT = /^(下一题|下一道|下一页|下一頁|继续|继续答题|next|next question|next page)$/i;
+  const STOP_TEXT = /(交卷|提交|保存并提交|结束考试|完成考试|上传|放弃|退出)/;
+
+  function isDisabled(el) {
+    if (!el) return true;
+    if (el.disabled === true) return true;
+    if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return true;
+    const cls = ' ' + String(el.className || '') + ' ';
+    return /([\s_-])(disabled|is-disabled|cannot|forbid)([\s_-])/i.test(cls);
+  }
+
+  function findNextBtn() {
+    const cands = document.querySelectorAll('button,a,div,span,input[type=button],input[type=submit],[role=button]');
+    for (const el of cands) {
+      if (!visStrict(el) || isDisabled(el)) continue;
+      if (el.children.length > 4) continue;              // 整个工具条不算
+      let t = txt(el);
+      if (!t) t = String(el.getAttribute('aria-label') || el.getAttribute('title') || el.value || '');
+      t = oneLine(t).replace(/^[>»→\s]+/, '');
+      if (!t || t.length > 16) continue;
+      if (STOP_TEXT.test(t)) continue;                   // 绝不点交卷
+      if (!NEXT_TEXT.test(t)) continue;
+      return el;
+    }
+    return null;
+  }
+
+  /** 页面上"3 / 96"这类进度指示：有就说明后面还有，没有就不猜 */
+  function progress() {
+    const cands = document.querySelectorAll('span,div,em,i,b,strong,p,li');
+    for (const el of cands) {
+      if (el.children.length) continue;
+      const t = txt(el);
+      if (!t || t.length > 18) continue;
+      const m = t.match(/^(?:第\s*)?(\d{1,3})\s*[\/／]\s*(\d{2,3})\s*(?:题|頁|页)?$/);
+      if (!m) continue;
+      const cur = Number(m[1]);
+      const total = Number(m[2]);
+      if (total >= 2 && cur >= 1 && cur <= total) return { cur, total, el };
+    }
+    return null;
+  }
+
+  /** 只有"这一屏后面确实还有"时才翻；整卷已渲染的页面不点任何按钮 */
+  function shouldAdvance(qs) {
+    if (!state.prefs.autoAdvance) return false;
+    const card = findCard();
+    if (card && card.cells.some((c) => !c.done)) return true;
+    if (qs.length <= 3) return true;                     // 一题一面 / 一屏三题
+    const p = progress();
+    if (p && p.cur < p.total) return true;               // 一屏五题但页面自己报"3/96"
+    return false;
+  }
+
+  /**
+   * 推进一屏，三条路：
+   *   1. 答题卡里的下一个未答格
+   *   2. 「下一题」按钮（点一次没反应，补一次 pointer 序列再点）
+   *   3. 什么都不点 —— 有些系统答完自己跳，等它跳
+   */
+  async function nextScreen(qs, baseline) {
+    if (!state.prefs.autoAdvance) return false;
+    const before = baseline || pageSig();
+
+    const card = findCard();
+    if (card) {
+      const cell = card.cells.find((c) => !c.done);
+      if (cell) {
+        try { cell.el.click(); } catch (e) { /* 继续试按钮 */ }
+        if (await waitChange(before, 8000)) return true;
+      }
+    }
+
+    const btn = findNextBtn();
+    if (btn) {
+      try { btn.click(); } catch (e) { /* 继续 */ }
+      if (await waitChange(before, 6000)) return true;
+      // 组件只认 pointerdown/mousedown：补一整串再试一次
+      const r = btn.getBoundingClientRect();
+      const base = {
+        bubbles: true, cancelable: true, composed: true, view: window,
+        button: 0, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2
+      };
+      try {
+        btn.dispatchEvent(new PointerEvent('pointerdown', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, base)));
+        btn.dispatchEvent(new MouseEvent('mousedown', base));
+        btn.dispatchEvent(new PointerEvent('pointerup', Object.assign({ pointerId: 1, pointerType: 'mouse', isPrimary: true }, base)));
+        btn.dispatchEvent(new MouseEvent('mouseup', base));
+        btn.dispatchEvent(new MouseEvent('click', base));
+      } catch (e) { /* ignore */ }
+      state.stats.clicked += 1;
+      return waitChange(before, 8000);
+    }
+
+    // 没有按钮也没有答题卡：可能答完自动跳，等它
+    return waitChange(before, 5000);
+  }
+
+  /* ============================================================
+   * 8. 真实输入（单题升级 / canvas 题兜底）
+   * ============================================================ */
   function contentRect() {
     const s = state.scale || 1;
     const bw = (window.outerWidth - window.innerWidth) / 2;
@@ -810,785 +1242,500 @@
       h: Math.round(window.innerHeight * s)
     };
   }
-  /** 最轻的一次点击：只派发一个 click。事件面越小，页面越抓不到把柄 */
-  function domClick(el) {
-    if (!el) return false;
-    try { el.click(); return true; } catch (e) { return false; }
-  }
 
-  /** 兜底：组件只监听 pointerdown/mousedown 时，才补一整串合成事件 */
-  function domClickFull(el) {
-    if (!el) return false;
-    const r = el.getBoundingClientRect();
-    const base = { bubbles: true, cancelable: true, composed: true, view: window, button: 0, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
-    const P = (t) => new PointerEvent(t, Object.assign({}, base, { pointerId: 1, pointerType: 'mouse', isPrimary: true }));
-    const M = (t) => new MouseEvent(t, base);
-    el.dispatchEvent(P('pointerdown')); el.dispatchEvent(M('mousedown'));
-    el.dispatchEvent(P('pointerup')); el.dispatchEvent(M('mouseup'));
-    el.dispatchEvent(M('click'));
-    return true;
-  }
-
-  function stateSig(el) {
-    if (!el) return '';
-    const s = getComputedStyle(el);
-    return [el.checked, el.getAttribute && el.getAttribute('aria-checked'), el.className, s.backgroundColor, s.borderColor, s.outlineColor, s.boxShadow].join('~');
-  }
-  function lookedSelected(opt) {
-    const nodes = [opt.input, opt.node, opt.label].filter(Boolean);
-    for (const n of nodes) {
-      if (n.tagName === 'INPUT') { if (n.checked) return true; continue; }
-      if (n.getAttribute && n.getAttribute('aria-checked') === 'true') return true;
-      const cls = String(n.className || '');
-      if (/(^|[\s_-])(selected|checked|active|on|cur|current)([\s_-]|$)/i.test(cls)) return true;
-    }
+  async function ensureNative() {
+    if (state.nativeDown) return true;
+    try {
+      const p = await chrome.runtime.sendMessage({ type: 'AI_SOUTI_AUTO_NATIVE', op: { kind: 'ping' } });
+      if (p && p.ok) {
+        state.nativeDown = true;
+        if (p.screen && p.screen.w && window.screen.width) state.scale = p.screen.w / window.screen.width;
+        return true;
+      }
+    } catch (e) { /* ignore */ }
+    state.nativeDown = false;
     return false;
   }
 
-  /** :hover 只对真实鼠标生效 —— 用它当"光标到底在哪"的探针，合成事件骗不过它 */
-  function hoverChain(el) {
-    const doc = (el && el.ownerDocument) || document;
-    try { return [...doc.querySelectorAll(':hover')]; } catch (e) { return []; }
-  }
-  function hoverHits(el) {
-    const chain = hoverChain(el);
-    for (const h of chain) {
-      if (h === el || (el.contains && el.contains(h)) || (h.contains && h.contains(el))) return true;
-    }
-    return false;
-  }
-
-  /** 逐个试候选缩放比，直到真实光标真的落在目标元素上 */
-  async function calibrateScale(probeEl) {
-    const el = probeEl;
-    if (!el) return state.scale || 1;
-    const cands = [];
-    const push = (v) => { if (v && isFinite(v) && v > 0.4 && v < 4 && !cands.some((c) => Math.abs(c - v) < 0.02)) cands.push(v); };
-    push(state.scale); push(window.devicePixelRatio); push(1); push(1.25); push(1.5); push(1.75); push(2); push(2.5);
-    const r = el.getBoundingClientRect();
+  function rectToScreen(r, dx, dy) {
+    const s = state.scale || 1;
     const bw = (window.outerWidth - window.innerWidth) / 2;
     const th = (window.outerHeight - window.innerHeight) - bw;
-    for (const s of cands) {
-      const x = Math.round((window.screenX + bw + r.left + r.width / 2) * s);
-      const y = Math.round((window.screenY + th + r.top + r.height / 2) * s);
-      try { await nativeOp({ kind: 'move', x, y }); } catch (e) { return s; }
-      await sleep(55);
-      if (hoverHits(el)) { state.scale = s; console.log(TAG, 'scale locked =', s); return s; }
-    }
-    console.warn(TAG, 'scale 校准失败，保持', state.scale, '（__aisAuto.preview() 可以看到识别范围）');
-    return state.scale || 1;
+    return {
+      x: Math.round((window.screenX + bw + r.left + r.width / 2 + (dx || 0)) * s),
+      y: Math.round((window.screenY + th + r.top + r.height / 2 + (dy || 0)) * s)
+    };
   }
 
-  /** 瞄准：先按公式落点，不中就小范围网格搜索，命中再点 */
-  async function aimAt(el, baseOverride) {
-    const base = baseOverride || (state.jitter === false ? screenXY(el) : jitterPoint(el));
-    const grid = [[0, 0], [3, 2], [-3, 2], [3, -2], [-3, -2], [7, 4], [-7, 4], [7, -4], [-7, -4], [12, 0], [0, 12], [-12, 0], [0, -12]];
-    for (const [dx, dy] of grid) {
-      try { await nativeOp({ kind: 'move', x: base.x + dx, y: base.y + dy }); } catch (e) { return { x: base.x, y: base.y, hit: false }; }
-      await sleep(45);
-      if (hoverHits(el)) return { x: base.x + dx, y: base.y + dy, hit: true, dx, dy };
-    }
-    return { x: base.x, y: base.y, hit: false };
+  function clampToContent(pt) {
+    const c = contentRect();
+    return {
+      x: Math.round(clamp(pt.x, c.x + 2, c.x + c.w - 3)),
+      y: Math.round(clamp(pt.y, c.y + 2, c.y + c.h - 3))
+    };
   }
 
-  /**
-   * 落答案：全程不碰鼠标、不聚焦、不滚动、不滚屏。
-   * 顺序按「事件面从小到大」排：
-   *   1) 直接写 checked + input/change —— 普通表单（多数老系统）到这一步就够了，没有指针事件
-   *   2) 被受控组件回滚 → 原生 click()：只多一个 click，不补 pointerdown/mousedown 序列
-   *   3) div / li 型选项 → click()；确实不响应再补完整序列
-   */
-  function applyState(opt, want) {
-    const input = opt.input || (opt.node && opt.node.tagName === 'INPUT' ? opt.node : null);
-    if (input) {
-      if (input.checked === want) return true;
-      const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'checked').set;
-      const set = (v) => { try { setter.call(input, v); } catch (e) { input.checked = v; } };
-      const fire = () => {
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        input.dispatchEvent(new Event('change', { bubbles: true }));
-      };
-      set(want);
-      fire();
-      if (input.checked !== want) {
-        // 受控组件把状态写了回去：走一次原生 click，再校正一次
-        try { input.click(); } catch (e) {}
-        if (input.checked !== want) { set(want); fire(); }
-      }
-      return input.checked === want;
-    }
-    const target = opt.label || opt.node;
-    if (!target) return false;
-    domClick(target);
-    if (lookedSelected(opt)) return true;
-    domClickFull(target);
-    return lookedSelected(opt);
-  }
-
-  /**
-   * 选一个选项：全程不移动真实光标、不滚动、不聚焦。
-   * radio：原生 click 一次（幂等，再点还是选中自己），组件和原生表单都认；
-   * checkbox：先静默写值（click 会把状态翻转），被受控组件回滚才补一次 click 并校正。
-   * 两种情况都不派发 pointerdown / mousedown 那套指针序列。
-   */
-  async function pick(opt) {
-    if (state.stop) return false;
-    const input = opt.input || (opt.node && opt.node.tagName === 'INPUT' ? opt.node : null);
-
-    if (!input) {
-      // 纯 div / li 选项：click 是唯一通道
-      domClick(opt.label || opt.node);
-      await sleep(rnd(60, 120));
-      if (lookedSelected(opt)) return true;
-      domClickFull(opt.label || opt.node);
-      await sleep(rnd(60, 120));
-      return lookedSelected(opt);
-    }
-
-    const isCheckbox = /checkbox/i.test(String(input.type || ''));
-    if (!isCheckbox) {
-      try { input.click(); } catch (e) {}
-      await sleep(rnd(40, 90));
-      if (input.checked) return true;
-      applyState(opt, true);                 // 页面把 click 拦了 → 属性兜底
-      return input.checked === true;
-    }
-
-    applyState(opt, true);
-    await sleep(rnd(30, 70));
-    if (input.checked === true) return true;
-    try { input.click(); } catch (e) {}
-    await sleep(rnd(30, 70));
-    if (input.checked !== true) applyState(opt, true);
-    return input.checked === true;
-  }
-
-  function setText(el, value) {
-    const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-    Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-  }
-  /** 填空：直接写值，不点鼠标、不聚焦（focus 会动 activeElement，能省就省） */
-  async function answerText(value, how, scope) {
-    const root = scope || document;
-    const boxes = [...root.querySelectorAll('textarea,input[type=text],input:not([type]),[contenteditable=true]')].filter(vis);
-    const box = boxes.find((b) => !b.value && !(b.textContent || '').trim()) || boxes[0];
-    if (!box) return false;
-    if (box.isContentEditable) {
-      box.textContent = value;
-      box.dispatchEvent(new InputEvent('input', { bubbles: true, data: value }));
-    } else {
-      setText(box, value);
-    }
-    return true;
-  }
-
-  /* ---------- 交卷闸门：任何情况下都不点提交 ---------- */
-  const SUBMIT_RE = /(交卷|交卷并|提交|上交|submit|finish\s*exam|完成考试|结束考试|确认提交|保存并提交|结束答题|终止考试)/i;
-
-  function isSubmitControl(el) {
+  async function guiClick(el) {
     if (!el) return false;
-    const label = txt(el) || el.value || el.getAttribute('aria-label') || el.title || '';
-    if (SUBMIT_RE.test(label)) return true;
-    if (el.tagName === 'BUTTON' && String(el.type || '').toLowerCase() === 'submit') {
-      if (SUBMIT_RE.test(label) || !label) return true;   // 无文字的 submit 按钮一律当交卷处理
-    }
-    if (el.closest && el.closest('form')) {
-      const t = String(el.type || el.getAttribute('type') || '').toLowerCase();
-      if (t === 'submit' && SUBMIT_RE.test(label)) return true;
-    }
-    return false;
-  }
-
-  /** 只按文字找按钮，且永远排除提交类按钮 */
-  function clickByText(re) {
-    const btns = [...document.querySelectorAll('button,a,div[role=button],span[class*=btn],input[type=button]')].filter(vis);
-    const safe = btns.filter((b) => !isSubmitControl(b));
-    const hit = safe.find((b) => re.test(txt(b) || b.value || ''));
-    if (hit) { domClick(hit); return true; }
-    return false;
-  }
-
-  /* ---------- 图像通道：canvas / 图片题 / 公式题 ---------- */
-  async function shotRegion(rect, opts) {
-    const o = opts || {};
-    const r = rect || contentRect();
-    const res = await nativeOp({ kind: 'shot', x: r.x, y: r.y, w: r.w, h: r.h, scale: o.scale || 1, format: o.format || 'jpeg' });
-    return { dataUrl: 'data:' + res.mime + ';base64,' + res.data, rect: r, mime: res.mime };
-  }
-
-  function askImage(dataUrl, promptText) {
-    return new Promise((resolve, reject) => {
-      const port = chrome.runtime.connect({ name: 'ai-souti-llm' });
-      let full = '';
-      port.onMessage.addListener((m) => {
-        if (!m) return;
-        if (m.type === 'delta') full += m.text || '';
-        else if (m.type === 'done') { try { port.disconnect(); } catch (e) {} resolve(m.text || full); }
-        else if (m.type === 'error') { try { port.disconnect(); } catch (e) {} reject(new Error(m.message || 'LLM error')); }
-      });
-      port.postMessage({ type: 'ask', image: dataUrl, text: promptText || '' });
-    });
-  }
-
-  /**
-   * 视觉兜底：题面画在 canvas 里、DOM 拿不到文字时用。
-   * 流程：高清截浏览器内容区 → 让视觉模型给出选项字母与像素坐标 → 换算成屏幕坐标点下去。
-   */
-  async function runVisual(cfg) {
-    const c = cfg || {};
-    await ensureScale();
-    const shot = await shotRegion(contentRect(), { scale: c.scale || 1, format: 'jpeg' });
-    const raw = await askImage(
-      shot.dataUrl,
-      '这是一张在线考试页面截图。请读出当前题目，并按要求只输出 JSON：' +
-        '{"stem":"题干","type":"single|multi|fill","options":[{"letter":"A","text":"选项文字","x":数字,"y":数字}],"answer":["B"],"answerText":""}，' +
-        'x/y 是该选项在图片中的像素中心点坐标。'
-    );
-    const ans = parseAnswer(raw);
-    const m = String(raw).match(/\{[\s\S]*\}/);
-    let geo = {};
-    if (m) { try { geo = JSON.parse(m[0]); } catch (e) {} }
-    const opts = Array.isArray(geo.options) ? geo.options : [];
-    const picked = [];
-    for (const o of opts) {
-      const L = String(o.letter || '').toUpperCase();
-      if (!ans.letters.includes(L)) continue;
-      if (typeof o.x !== 'number' || typeof o.y !== 'number') continue;
-      const x = shot.rect.x + Math.round(o.x);
-      const y = shot.rect.y + Math.round(o.y);
-      await nativeOp({ kind: 'click', x, y });
-      picked.push(L);
-      await sleep(rnd(150, 320));
-    }
-    if (ans.text && !picked.length) await answerText(ans.text, 'native');
-    return { picked, geometry: opts.length, ans };
-  }
-
-  /* ---------- 主循环 ---------- */
-  const state = {
-    running: false, stop: false, how: 'dom', solved: 0, failed: [], log: [], scale: 0,
-    stealth: true,      // 隐身：只用 DOM 落答案，绝不派发指针序列、不移动真实光标
-    jitter: true,       // 落点抖动（仅视觉兜底通道用）
-    signal: 'badge',    // 回执方式：badge 只更新图标 | cursor 光标画图案（会动鼠标，默认关）
-    search: false,      // 自动答题时是否让模型联网搜索（后台按服务商映射参数）
-    batchSize: 6,       // 一次问几题
-    minConfidence: 0.35
-  };
-
-  /** 设置页里的自动答题偏好（联网搜索 / 批量 / 置信度下限） */
-  async function readPrefs() {
+    if (!(await ensureNative())) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 2 || r.height < 2) return false;
+    const jx = r.width > 26 ? (Math.random() - 0.5) * r.width * 0.5 : 0;
+    const jy = r.height > 18 ? (Math.random() - 0.5) * r.height * 0.45 : 0;
+    const pt = clampToContent(rectToScreen(r, jx, jy));
     try {
-      const r = await chrome.storage.local.get('settings');
-      const s = r && r.settings;
-      if (!s) return;
-      if (typeof s.autoSearch === 'boolean') state.search = s.autoSearch;
-      if (Number(s.autoBatch) > 0) state.batchSize = Number(s.autoBatch);
-      if (Number(s.autoConfidence) > 0) state.minConfidence = Number(s.autoConfidence);
-      // 默认一失焦就停手；关掉是给调试用的（DevTools 抢焦点也算一次切屏）
-      state.onBlur = s.autoBlurStop === false ? 'continue' : 'strict';
-    } catch (e) { /* 自测页没有 storage */ }
+      const resp = await chrome.runtime.sendMessage({
+        type: 'AI_SOUTI_AUTO_NATIVE',
+        op: { kind: 'click', x: pt.x, y: pt.y, button: 1 }
+      });
+      return Boolean(resp && resp.ok);
+    } catch (e) {
+      return false;
+    }
   }
 
-  /* ---------- 切屏保险：答题全程一次都不许丢焦点 ----------
-   * 本脚本跑在隔离世界，addEventListener 是浏览器原生的，MAIN world 的隐身补丁改不到这里。
-   * 所以这里收到的事件就是「窗口真的失焦 / 页面真的被切走」—— 拿它当切屏次数的硬指标，
-   * 一旦发生就立刻停手，绝不在后台继续答题。 */
-  const focus = { lost: 0, hidden: 0, events: [], startedAt: 0, on: false };
+  async function guiPoint(host, nx, ny) {
+    if (!host || !(await ensureNative())) return false;
+    const r = host.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4) return false;
+    const pt = clampToContent(rectToScreen(r, (nx - 0.5) * r.width, (ny - 0.5) * r.height));
+    try {
+      const resp = await chrome.runtime.sendMessage({
+        type: 'AI_SOUTI_AUTO_NATIVE',
+        op: { kind: 'click', x: pt.x, y: pt.y, button: 1 }
+      });
+      return Boolean(resp && resp.ok);
+    } catch (e) {
+      return false;
+    }
+  }
 
+  async function shotContent() {
+    if (!(await ensureNative())) return '';
+    const r = contentRect();
+    try {
+      const resp = await chrome.runtime.sendMessage({
+        type: 'AI_SOUTI_AUTO_NATIVE',
+        op: { kind: 'shot', x: r.x, y: r.y, w: r.w, h: r.h, format: 'jpeg' }
+      });
+      if (!resp || !resp.ok || !resp.data) return '';
+      return 'data:' + (resp.mime || 'image/jpeg') + ';base64,' + resp.data;
+    } catch (e) {
+      return '';
+    }
+  }
+
+  /** 题面在 canvas 里：整块截图问一次，模型只回字母（必要时给归一化点） */
+  async function solveCanvas(q) {
+    if (!state.prefs.autoGui) return false;
+    const img = await shotContent();
+    if (!img) return false;
+    const opts = q.options.length ? '\n选项：\n' + q.options.map((o) => o.letter + '. ' + o.text).join('\n') : '';
+    let raw = '';
+    try {
+      raw = await ask(
+        '这一屏是一道画在 canvas 里的题，请作答。' + opts +
+        '\n只输出 {"answers":[{"i":1,"answer":["字母"],"answerText":"","confidence":0.8,"point":[x,y]}]}，' +
+        'point 是该选项在截图里的相对位置（0~1，左上角为 0,0）。',
+        { image: img }
+      );
+    } catch (e) {
+      return false;
+    }
+    const a = (parseBatch(raw, 1).get(1)) || null;
+    if (!a) return false;
+    const hits = resolveOptions(q, a);
+    if (hits.length) {
+      const ok = await escalate(q, hits[0]);
+      if (ok) { state.solved += 1; note(q, true, 'canvas'); return true; }
+    }
+    if (a.point) {
+      const ok = await guiPoint(q.host, a.point[0], a.point[1]);
+      if (ok) {
+        state.solved += 1;
+        note(q, true, 'canvas-point');
+        return true;
+      }
+    }
+    state.failed.push({ i: q.index, id: q.id, err: 'canvas' });
+    return false;
+  }
+
+  /* ============================================================
+   * 9. 焦点 / 隐身
+   * ============================================================ */
   function startFocusWatch() {
-    stopFocusWatch();
-    focus.lost = 0; focus.hidden = 0; focus.events = []; focus.startedAt = Date.now(); focus.on = true;
-    focus.onBlur = () => {
-      focus.lost++;
-      focus.events.push({ t: Date.now(), kind: 'blur' });
-      if (state.running && state.onBlur !== 'continue') {
-        state.stop = true;
+    if (state.fwOff) state.fwOff();
+    const onBlur = () => {
+      state.focus.blur += 1;
+      if (state.prefs.autoBlurStop && !state.stop) {
         state.stopReason = 'blur';
-        console.warn(TAG, '真实窗口失焦 → 立刻停手。焦点多半跑到了 DevTools 或别的窗口：关掉控制台、点一下考试页再按 Alt+Y。');
-      }
-    };
-    focus.onVis = () => {
-      if (!document.hidden) return;
-      focus.hidden++;
-      focus.events.push({ t: Date.now(), kind: 'hidden' });
-      if (state.running && state.onBlur !== 'continue') {
         state.stop = true;
-        state.stopReason = 'hidden';
-        console.warn(TAG, '页面被切到后台 → 立刻停手。答题期间别切标签页，也别把 DevTools 拖到独立窗口。');
       }
     };
-    focus.onHide = () => { focus.events.push({ t: Date.now(), kind: 'pagehide' }); };
-    window.addEventListener('blur', focus.onBlur, true);
-    document.addEventListener('visibilitychange', focus.onVis, true);
-    window.addEventListener('pagehide', focus.onHide, true);
+    const onVis = () => {
+      if (document.hidden) {
+        state.focus.hidden += 1;
+        state.paused = true;
+        if (state.prefs.autoBlurStop && !state.stop) {
+          state.stopReason = 'hidden';
+          state.stop = true;
+        }
+      } else {
+        state.paused = false;
+      }
+    };
+    window.addEventListener('blur', onBlur, true);
+    document.addEventListener('visibilitychange', onVis, true);
+    state.fwOff = () => {
+      window.removeEventListener('blur', onBlur, true);
+      document.removeEventListener('visibilitychange', onVis, true);
+      state.fwOff = null;
+    };
   }
 
   function stopFocusWatch() {
-    if (!focus.on) return;
-    try { window.removeEventListener('blur', focus.onBlur, true); } catch (e) {}
-    try { document.removeEventListener('visibilitychange', focus.onVis, true); } catch (e) {}
-    try { window.removeEventListener('pagehide', focus.onHide, true); } catch (e) {}
-    focus.on = false;
+    if (state.fwOff) state.fwOff();
   }
 
   function focusReport() {
-    return {
-      lost: focus.lost,
-      hidden: focus.hidden,
-      ms: focus.startedAt ? Date.now() - focus.startedAt : 0,
-      events: focus.events.slice(0, 20)
+    return '失焦 ' + state.focus.blur + ' 次 / 隐藏 ' + state.focus.hidden + ' 次';
+  }
+
+  async function ensureStealth() {
+    try {
+      const r = await chrome.runtime.sendMessage({ type: 'AI_SOUTI_STEALTH_GET' });
+      if (!r || !r.enabled) return 'off';
+    } catch (e) {
+      return 'unknown';
+    }
+    try {
+      const r = await chrome.runtime.sendMessage({ type: 'AI_SOUTI_STEALTH_ENSURE' });
+      if (r && r.ok) return 'ok' + (r.latePatched ? '+' + r.latePatched : '');
+      return 'fail';
+    } catch (e) {
+      return 'fail';
+    }
+  }
+
+  async function readPrefs() {
+    let s = {};
+    try {
+      s = (await chrome.runtime.sendMessage({ type: 'AI_SOUTI_GET_SETTINGS' })) || {};
+    } catch (e) { /* 自测页无 settings */ }
+    state.prefs = {
+      autoBatch: clamp(Number(s.autoBatch) || 6, 1, 20),
+      autoConfidence: Number.isFinite(Number(s.autoConfidence)) ? Number(s.autoConfidence) : 0,
+      autoBlurStop: s.autoBlurStop === true,
+      autoAdvance: s.autoAdvance !== false,
+      autoMaxScreen: clamp(Number(s.autoMaxScreen) || 120, 1, 400),
+      autoGui: s.autoGui !== false,
+      autoHidden: s.autoHidden || 'auto',
+      autoSearch: s.autoSearch === true
     };
+    return state.prefs;
   }
 
-  /** 开跑前的隐身就绪检查：补丁没到位就不开始，避免裸奔被页面记一次切屏 */
-  async function ensureStealth(force) {
-    // 普通页面里的自测 mock 没有 runtime.id，跳过（真扩展里一定存在）
-    if (!(window.chrome && chrome.runtime && chrome.runtime.id)) {
-      console.log(TAG, '非扩展环境：跳过隐身检查（自测页）');
-      return { ok: true, skipped: true };
-    }
-    let r = null;
-    try { r = await chrome.runtime.sendMessage({ type: 'AI_SOUTI_STEALTH_ENSURE' }); }
-    catch (e) { r = { ok: false, error: e.message }; }
-    state.stealthReport = r || { ok: false, error: 'no response' };
-    if (r && r.ok) {
-      if (r.latePatched) console.warn(TAG, '补丁是刚补上的：页面加载时还没开隐身，本次答题靠"不切屏"兜底');
-      return r;
-    }
-    const why = (r && r.error) || (r && r.granted === false ? '没有「读取和更改所有网站的数据」权限' : '补丁未生效');
-    if (force) { console.warn(TAG, '隐身补丁未完全就绪，强制继续：', why); return r || {}; }
-    throw new Error('隐身补丁没就绪（' + why + '）。到设置页打开「隐身模式」并刷新本页后，再按 Alt+Y。');
+  /* ============================================================
+   * 10. 报告：不看控制台也知道它干了什么
+   * ============================================================ */
+  function reportText() {
+    const s = state.stats;
+    const lines = [
+      '识别：' + s.detected + ' 题（选项原子 ' + s.visible + ' 可见，填空 ' + s.textQ + '）',
+      '切段：' + (state.siteRule ? '模型规则 ' + state.siteRule.qSel : 'LCA') +
+        ' · 隐藏题' + (state.includeHidden ? '已并入' : '未并入'),
+      '题干来源：' + state.gStem || 'slice',
+      '请求：批 ' + s.batch + ' 次，漏题补问 ' + s.miss + '，解析失败 ' + s.parseFail,
+      '落答案：成功 ' + state.solved + ' / 回读失败 ' + s.applyFail + ' / 升级 GUI ' + s.escalated,
+      '翻页：' + state.screens + ' 屏，点了 ' + s.clicked + ' 次，跳过已答屏 ' + s.skippedScreen,
+      '焦点：' + focusReport(),
+      '停手：' + (state.stopReason || (state.solved ? '全部答完' : '无进展'))
+    ];
+    return lines.join('\n');
   }
 
-  /** 识别结果自检：任何一条不过就跳过这道题，绝不瞎点 */
-  function validateQuestion(q) {
-    const issues = [];
-    if (!q || !q.host) issues.push('no-host');
-    const opts = (q && q.options) || [];
-    if (!q || q.mode === 'text') {
-      if (!q || !q.stem || q.stem.length < 2) issues.push('empty-stem');
-      return { ok: issues.length === 0, issues };
-    }
-    if (opts.length < 2) issues.push('options<2:' + opts.length);
-    const letters = opts.map((o) => o.letter);
-    if (new Set(letters).size !== letters.length) issues.push('dup-letter');
-    const texts = opts.map((o) => (o.text || '').trim());
-    if (texts.some((t) => !t)) issues.push('empty-option-text');
-    if (new Set(texts).size !== texts.length) issues.push('dup-option-text');
-    if (opts.some((o) => (o.text || '').length > 400)) issues.push('option-too-long');
-    if (q.stem && q.stem.length < 2 && !opts.length) issues.push('empty-stem');
-    const hostTxt = txt(q.host);
-    if (hostTxt.length < 4) issues.push('host-too-short');
-    return { ok: issues.length === 0, issues };
+  async function saveReport(extra) {
+    const payload = Object.assign({
+      at: Date.now(),
+      url: location.href,
+      plan: state.plan,
+      solved: state.solved,
+      failed: state.failed,
+      stats: state.stats,
+      focus: state.focus,
+      stopReason: state.stopReason,
+      text: reportText(),
+      log: state.log.slice(-80)
+    }, extra || {});
+    try { await chrome.storage.local.set({ autoReport: payload }); } catch (e) { /* ignore */ }
+    try { console.log(TAG, '报告\n' + payload.text); } catch (e) { /* ignore */ }
+    return payload;
   }
 
-  /**
-   * 整卷模式：把这一页（含被隐藏、等着翻页才显示的）所有题目一次性读出来，
-   * 逐题作答后直接写状态，不点下一题、不滚动、不移动鼠标。
-   * 适用：答题卡分页但题目已全部渲染在 DOM 里的考试系统。
-   */
-  async function runAll(cfg) {
-    const c = cfg || {};
-    state.running = true; state.stop = false; state.solved = 0; state.failed = []; state.log = [];
-    state.qIndex = 0; state.lastError = null; state.nativeDown = false; state.stopReason = '';
-    state.includeHidden = c.includeHidden === true;    // 默认只答当前屏幕上的题
-    const prevHow = state.how;
-    state.how = 'dom';                                  // 整卷模式不点按钮，不需要真实鼠标
+  async function signal(kind) {
     try {
-      // 切屏保险：开跑前确认前台 + 补丁到位，然后挂真实焦点监听
-      await readPrefs();
-      if (document.hidden) throw new Error('当前标签页不在前台 —— 先切回考试页再按 Alt+Y（否则这次答题本身就是一次切屏）');
-      if (!document.hasFocus()) console.warn(TAG, '焦点不在考试页（多半在 DevTools 或别的窗口）：一开跑就可能判失焦，先点一下页面再按 Alt+Y 更稳。');
-      await ensureStealth(c.force);
-      startFocusWatch();
-      hideUI();
-      if (!c.quiet) await signal('start');
-      const qs = scan();
-      if (!qs.length) {
-        await diagnose();
-        throw new Error('这一页没有识别到题目（5 条规则都没命中）');
-      }
-      console.log(TAG, '整卷模式：识别到 ' + qs.length + ' 道题');
-      await readPrefs();
-      const batchSize = Math.max(1, Math.min(Number(c.batchSize) || state.batchSize || 6, 20));
-      for (let i = 0; i < qs.length && !state.stop; i += batchSize) {
-        const slice = qs.slice(i, i + batchSize);
-        const todo = [];
-        for (const q of slice) {
-          state.qIndex++;
-          const n = state.qIndex;
-          const chk = validateQuestion(q);
-          if (!chk.ok) {
-            const msg = '识别校验不过: ' + chk.issues.join(',');
-            state.log.push({ i: n, ok: false, err: msg });
-            state.failed.push({ i: n, err: msg });
-            continue;
-          }
-          if (q.options.length && c.skipAnswered !== false) {
-            const done = q.options.some((o) => (o.input && o.input.checked) || lookedSelected(o));
-            if (done) { state.log.push({ i: n, ok: true, skipped: true }); state.solved++; continue; }
-          }
-          todo.push({ q, n });
-        }
-        if (!todo.length || state.stop) continue;
-
-        let answers;
-        try {
-          answers = await solveBatch(todo.map((x) => x.q));
-        } catch (e) {
-          console.warn(TAG, '批量提问失败，回退逐题：', e.message);
-          answers = new Map();
-        }
-        for (const [k, item] of todo.entries()) {
-          if (state.stop) break;
-          try {
-            let ans = answers.get(k + 1);
-            if (!ans) ans = await askOne(item.q);        // 批量漏了这题 → 单独补问
-            const r = await applyAnswer(item.q, ans);
-            state.log.push({ i: item.n, ok: true, pick: r.pick, text: r.text });
-            state.solved++;
-          } catch (e) {
-            if (state.stop) break;
-            state.log.push({ i: item.n, ok: false, err: e.message });
-            state.failed.push({ i: item.n, err: e.message });
-          }
-        }
-        if (i + batchSize < qs.length && !state.stop) {
-          const last = todo[todo.length - 1].q;
-          const wait = c.quiet
-            ? rnd(280, 750)                                        // 守护模式：你已经在等了，别磨蹭
-            : (c.pace ? rnd(c.pace[0], c.pace[1]) * 1000 : Math.min(thinkTime(last.stem, last.options.length) / 2, 4000));
-          await nap(wait);
-        }
-      }
-    } catch (e) {
-      state.lastError = e.message;
-      console.warn(TAG, 'runAll 中止:', e.message);
-      try { await chrome.storage.local.set({ autoLastError: { at: Date.now(), msg: e.message, url: location.href } }); } catch (_) {}
-      throw e;
-    } finally {
-      state.running = false;
-      stopFocusWatch();
-      const fc = focusReport();
-      if (!c.quiet) {
-        console.log(TAG, '切屏统计（扩展侧真实监听）：失焦 ' + fc.lost + ' 次 / 隐藏 ' + fc.hidden + ' 次');
-        if (!fc.lost && !fc.hidden) console.log(TAG, '✓ 全程零切屏');
-      }
-      if (state.stopReason === 'blur' || state.stopReason === 'hidden') {
-        console.warn(TAG, '本次是「开跑后被切屏」提前收手的：已答 ' + state.solved + ' 题。把考试页放回前台、焦点留在页面上，再按 Alt+Y 继续。');
-      }
-      state.how = prevHow;
-      try { await chrome.storage.local.set({ autoLog: { at: Date.now(), url: location.href, mode: 'all', log: state.log, focus: fc, stealth: state.stealthReport, stopReason: state.stopReason } }); } catch (e) {}
-      if (!c.quiet) await signal(state.lastError ? 'error' : state.stop ? 'stop' : (state.failed.length ? 'error' : 'done'));
-      state.lastError = null;
-    }
-    const unchecked = [...document.querySelectorAll(RADIO)].filter((i) => !i.checked).length;
-    return { solved: state.solved, failed: state.failed, total: state.log.length, untouchedInputs: unchecked, focus: focusReport(), stealth: state.stealthReport, stopped: state.stopReason || '' };
+      chrome.runtime.sendMessage({ type: 'AI_SOUTI_AUTO_STATE', state: kind }).catch(() => {});
+    } catch (e) { /* ignore */ }
   }
 
-  /** 可被急停打断的等待：stop 一置位，最多 120ms 就退出 */
-  async function nap(ms) {
-    const end = Date.now() + ms;
-    while (Date.now() < end && !state.stop) {
-      await sleep(Math.min(120, Math.max(0, end - Date.now())));
-    }
-  }
-
-  /** 页面指纹：判断翻页是否成功，同时防止在同一页死循环 */
-  function pageSig() {
-    const qs = scan();
-    const checked = document.querySelectorAll(RADIO + ':checked').length;
-    const head = qs[0] ? qs[0].stem.slice(0, 60) : '';
-    return qs.length + '|' + checked + '|' + head;
-  }
-
-  async function waitPageChange(before, timeoutMs) {
-    const end = Date.now() + (timeoutMs || 15000);
-    while (Date.now() < end && !state.stop) {
-      await sleep(280);
-      if (pageSig() !== before) return true;
-    }
+  function hideUI() {
+    try {
+      if (window.__aiSouti && window.__aiSouti.hide) { window.__aiSouti.hide(); return true; }
+    } catch (e) { /* ignore */ }
     return false;
   }
 
-  function isDisabled(el) {
-    if (!el) return true;
-    if (el.disabled) return true;
-    if (el.getAttribute && el.getAttribute('aria-disabled') === 'true') return true;
-    const cls = String(el.className || '');
-    if (/(^|[\s_-])(disabled|is-disabled|btn-disable)([\s_-]|$)/i.test(cls)) return true;
-    const s = getComputedStyle(el);
-    if (s.pointerEvents === 'none') return true;
-    return false;
-  }
+  /* ============================================================
+   * 11. 主流程
+   * ============================================================ */
+  async function runAll(opts) {
+    const o = opts || {};
+    if (state.running) return { solved: state.solved, failed: state.failed, busy: true, plan: state.plan };
 
-  /** 只翻页，永不提交；按钮被禁用就不点 */
-  function clickNext() {
-    const re = /^\s*(下一题|下一页|下一部分|下一大题|Next)\s*$/i;
-    const btns = [...document.querySelectorAll('button,a,div[role=button],span[class*=btn],input[type=button]')].filter(vis);
-    const hit = btns.filter((b) => !isSubmitControl(b)).find((b) => re.test(txt(b) || b.value || ''));
-    if (!hit || isDisabled(hit)) return false;
-    domClick(hit);
-    return true;
-  }
-
-  async function run(cfg) {
-    const c = cfg || {};
-    // 自动答题只走 DOM：不移动真实光标、不用系统级点击。
-    state.how = 'dom';
-    const pace = c.pace || [4, 9];
-    if (typeof c.minConfidence === 'number') state.minConfidence = c.minConfidence;
-    if (c.stealth === false) state.stealth = false;
-    if (c.signal) state.signal = c.signal;
-    state.running = true; state.stop = false; state.solved = 0; state.failed = []; state.log = [];
-    state.qIndex = 0;
-    state.scrolls = 0;
-    state.lastError = null;
-    state.nativeDown = false;
+    state.running = true;
+    state.stop = false;
     state.stopReason = '';
-    // 切屏保险：先确认页面在前台、补丁在生效，再挂真实焦点监听。任何一步不过就不开跑。
-    try {
-      await readPrefs();
-      if (document.hidden) throw new Error('当前标签页不在前台 —— 先切回考试页再开跑（否则这次答题本身就是一次切屏）');
-      if (!document.hasFocus()) console.warn(TAG, '焦点不在考试页（多半在 DevTools 或别的窗口）：一开跑就可能判失焦，先点一下页面。');
-      await ensureStealth(c.force);
-    } catch (e) {
-      state.running = false;
-      throw e;
-    }
+    state.solved = 0;
+    state.failed = [];
+    state.log = [];
+    state.screens = 0;
+    state.focus = { blur: 0, hidden: 0 };
+    state.stats = { detected: 0, visible: 0, hiddenQ: 0, batch: 0, miss: 0, parseFail: 0, applyFail: 0, escalated: 0, textQ: 0, clicked: 0, skippedScreen: 0 };
+    state.lastSig = '';
+    state.runIds = new Set();
+
+    await readPrefs();
+    if (o.blurStop != null) state.prefs.autoBlurStop = o.blurStop === true;
+    await loadSiteRule();
+    hideUI();
     startFocusWatch();
-    hideUI();                       // 开跑就收面板，屏幕上什么都不显示
-    await signal('start');          // 只更新图标，不碰鼠标
-    PLAN = await calibrate(false);
-    const maxPages = c.maxPages || 40;
-    let pages = 0;
+    signal('run');
+
+    const stealth = await ensureStealth();
+    const L = await ledgerLoad();
 
     try {
-      while (!state.stop && pages < maxPages) {
-        const sigBefore = pageSig();
+      const maxScreen = clamp(Number(state.prefs.autoMaxScreen) || 120, 1, 400);
+      for (let round = 0; round < maxScreen; round += 1) {
+        if (state.stop) break;
+        state.screens += 1;
         const qs = scan();
         if (!qs.length) {
-          if (pages === 0) {
-            await diagnose();
-            try { chrome.runtime.sendMessage({ type: 'AI_SOUTI_AUTO_STATE', state: 'error' }).catch(() => {}); } catch (e) {}
-            throw new Error('这一页没有识别到题目（5 条规则都没命中），已打印诊断');
-          }
+          if (round === 0) throw new Error('这一屏没有识别到题目');
+          state.stopReason = '翻到第 ' + state.screens + ' 屏时没有题了';
           break;
         }
+        state.plan = (state.siteRule ? 'rule:' + state.siteRule.qSel : 'lca') + ' × ' + qs.length;
+        const froms = qs.map((q) => q.from);
+        const pick = (k) => froms.filter((x) => x === k).length + '/' + froms.length;
+        state.gStem = 'slice ' + pick('slice') + ' · sib ' + pick('sib') + ' · fallback ' + pick('fallback');
 
-        // 第一页不再做光标校准：自动答题全程不动鼠标
-
-        const batchSize = Math.max(1, Math.min(Number(c.batchSize) || state.batchSize || 6, 20));
-        for (let i = 0; i < qs.length && !state.stop; i += batchSize) {
-          const slice = qs.slice(i, i + batchSize);
-          const todo = [];
-          for (const q of slice) {
-            // 已经选过的题不重复作答（滚动续答、中途重跑都靠这个）
-            if (c.skipAnswered !== false && q.options.length) {
-              const done = q.options.some((o) => (o.input && o.input.checked) || lookedSelected(o));
-              if (done) { console.log(TAG, '第 ' + (state.qIndex + 1) + ' 题已有答案，跳过'); state.qIndex++; continue; }
-            }
-            state.qIndex++;
-            const n = state.qIndex;
-            const chk = validateQuestion(q);
-            if (!chk.ok) {
-              const msg = '识别校验不过: ' + chk.issues.join(',');
-              state.log.push({ i: n, ok: false, err: msg });
-              state.failed.push({ i: n, err: msg });
-              continue;
-            }
-            todo.push({ q, n });
-          }
-          if (!todo.length || state.stop) continue;
-
-          let answers;
-          try {
-            answers = await solveBatch(todo.map((x) => x.q));
-          } catch (e) {
-            console.warn(TAG, '批量提问失败，回退逐题：', e.message);
-            answers = new Map();
-          }
-          for (const [k, item] of todo.entries()) {
-            if (state.stop) break;
-            try {
-              let ans = answers.get(k + 1);
-              if (!ans) ans = await askOne(item.q);
-              const r = await applyAnswer(item.q, ans);
-              state.log.push({ i: item.n, ok: true, pick: r.pick, text: r.text });
-              state.solved++;
-            } catch (e) {
-              if (state.stop) break;
-              state.log.push({ i: item.n, ok: false, err: e.message });
-              state.failed.push({ i: item.n, err: e.message });
-            }
-          }
-          if (i + batchSize < qs.length && !state.stop) {
-            const nq = qs[i + batchSize];
-            const wait = state.stealth === false ? rnd(pace[0], pace[1]) * 1000 : Math.min(thinkTime(nq.stem, nq.options.length), 6000);
-            await nap(wait);
-          }
-        }
-
+        const sigBefore = pageSig();
+        const before = state.solved;
+        const pending = await solveQuestions(qs, L);
         if (state.stop) break;
 
-        // 整卷同页、题目很长时，先往下滚一屏再扫一次
-        const atBottom = () => (window.scrollY + window.innerHeight) >= (document.body.scrollHeight - 60);
-        if (!atBottom() && state.scrolls < (c.maxScrolls || 60) && pageSig() === sigBefore) {
-          state.scrolls++;
-          window.scrollBy({ top: Math.round(window.innerHeight * 0.85), behavior: 'smooth' });
-          await nap(700);
-          if (!state.stop && pageSig() !== sigBefore) continue;
-        }
-
-        if (c.autoNext === false) { console.log(TAG, 'autoNext=false，本页作答完毕，停在这里等你检查'); break; }
-        if (!clickNext()) {
-          const pend = [...document.querySelectorAll('button,a,div[role=button],input[type=button]')].filter(vis).filter(isSubmitControl);
-          if (pend.length) console.log(TAG, '检测到提交类按钮(' + pend.length + '个)，已跳过 —— 等你人工检查后自己交卷');
-          else console.log(TAG, '没有下一题按钮，本卷作答结束');
+        // 这一屏全答完、而且题数不止一两个 → 说明整卷都在 DOM 里，到此为止
+        if (!pending && qs.length > 3) {
+          state.stopReason = '这一屏的题都答完了';
           break;
         }
-        const moved = await waitPageChange(sigBefore, c.pageTimeout || 8000);
-        if (!moved) { console.log(TAG, '翻页后页面没有变化，停止（防止在同一页重复作答）'); break; }
-        pages++;
-        console.log(TAG, '第 ' + (pages + 1) + ' 页');
+        // 一题一面：这一屏答完还要往后翻；整卷已渲染：不点任何按钮
+        if (!shouldAdvance(qs)) {
+          if (!pending && !state.solved) state.stopReason = '台账显示这一屏已答完';
+          break;
+        }
+        if (!pending && state.solved === before) {
+          // 这一屏已经答过（可能是翻回来），仍然继续往后走
+          state.stats.skippedScreen += 1;
+        }
+
+        const moved = await nextScreen(qs, sigBefore);
+        if (!moved) {
+          state.stopReason = round === 0
+            ? '答完了，但翻不动下一屏（没找到答题卡或「下一题」）'
+            : '翻到第 ' + state.screens + ' 屏就翻不动了';
+          break;
+        }
+
+        // 死循环保险：翻完还是同一屏，就停手，别在原地来回点
+        const sig = pageSig();
+        if (sig === state.lastSig) {
+          state.stopReason = '翻页后题面没有变化，停手';
+          break;
+        }
+        state.lastSig = sig;
+        await sleep(320);
       }
-    } catch (e) {
-      state.lastError = e.message;
-      console.warn(TAG, 'run 中止:', e.message);
-      try { await chrome.storage.local.set({ autoLastError: { at: Date.now(), msg: e.message, url: location.href } }); } catch (_) {}
-      throw e;
     } finally {
-      state.running = false;
+      await ledgerSave(L);
       stopFocusWatch();
-      const fc = focusReport();
-      if (!c.quiet) {
-        console.log(TAG, '切屏统计（扩展侧真实监听）：失焦 ' + fc.lost + ' 次 / 隐藏 ' + fc.hidden + ' 次');
-        if (!fc.lost && !fc.hidden) console.log(TAG, '✓ 全程零切屏');
+      state.running = false;
+      if (typeof window !== 'undefined') {
+        await saveReport({ stealth });
       }
-      if (state.stopReason === 'blur' || state.stopReason === 'hidden') {
-        console.warn(TAG, '本次是「开跑后被切屏」提前收手的：已答 ' + state.solved + ' 题。把考试页放回前台、焦点留在页面上，再按 Alt+Y 继续。');
-      }
-      try { await chrome.storage.local.set({ autoLog: { at: Date.now(), url: location.href, plan: PLAN, log: state.log, focus: fc, stealth: state.stealthReport, stopReason: state.stopReason } }); } catch (e) {}
-      await signal(state.lastError ? 'error' : state.stop ? 'stop' : (state.failed.length ? 'error' : 'done'));
-      state.lastError = null;
+      await signal(state.failed.length ? 'error' : 'done');
     }
-    return { solved: state.solved, failed: state.failed, pages, plan: PLAN, focus: focusReport(), stopped: state.stopReason || '' };
+
+    return { solved: state.solved, failed: state.failed, plan: state.plan, stopped: state.stopReason };
   }
 
-  /* 预览：只识别 + 描红，不点任何东西 */
-  /** 预览：光标依次滑过每个识别到的选项，零 DOM 痕迹 */
+  /** 兼容旧调用：run({how,pace,autoNext}) 现在等价于跑一轮 */
+  async function run(opts) {
+    return runAll(opts || {});
+  }
+
+  async function calibrate() {
+    const qs = scan();
+    const score = qs.length * 10 + (qs[0] && qs[0].options.length ? 5 : 0);
+    return { rule: 'lca', score, questions: qs.length };
+  }
+
   async function preview() {
     const qs = scan();
-    for (const q of qs) {
-      for (const o of q.options) {
-        const t = o.input || o.label || o.node;
-        try {
-          const p = rectToScreen(t.getBoundingClientRect(), 0, 0);
-          await nativeOp({ kind: 'move', x: p.x, y: p.y, steps: 12 });
-        } catch (e) { /* 宿主没连上就跳过 */ }
-        await sleep(90);
-      }
-      await sleep(120);
-    }
+    console.log(TAG, '预览', qs.map((q) => q.index + '. ' + q.stem.slice(0, 40)));
     return qs.length;
   }
 
-  window.__aisAuto = {
-    scan, run, runAll, startWatch, stopWatch, signal, diagnose, ask, askImage, shotRegion, runVisual, contentRect, ensureScale, calibrateScale, aimAt, hoverHits, validateQuestion, parseAnswer, parseBatch, hitOptions, cleanStem, cleanOption, normalizeOptions, solveBatch, askOne, readPrefs, ensureStealth, focusReport, startFocusWatch, stopFocusWatch, clickByText, nativeOp, screenXY, isSubmitControl, state, preview,
-    calibrate: (f) => calibrate(f !== false),
-    stop: () => { state.stop = true; stopWatch(); return 'stopping'; },
-    ping: () => nativeOp({ kind: 'ping' }),
-    hideUI,
-    async report() {
-      try {
-        const r = await chrome.storage.local.get('autoLog');
-        const log = r && r.autoLog;
-        if (!log) { console.log(TAG, '没有历史记录'); return null; }
-        console.table((log.log || []).map((x) => ({
-          题号: x.i, 成功: x.ok,
-          答案: x.ok ? (x.skipped ? '(已答)' : (x.pick || []).join(',') || x.text || '') : x.err
-        })));
-        console.log(TAG, 'plan =', log.plan, '| url =', log.url);
-        return log;
-      } catch (e) { return null; }
-    },
-    dump() {
-      const trials = Object.keys(RULES).map((id) => { let q = []; try { q = RULES[id]() || []; } catch (e) {} return { rule: id, score: scoreQuestions(q), n: q.length, q }; });
-      trials.sort((a, b) => b.score - a.score);
-      console.table(trials.map((t) => ({ rule: t.rule, score: t.score, questions: t.n, firstStem: (t.q[0] && t.q[0].stem || '').slice(0, 40) })));
-      console.log(TAG, 'winner =', trials[0].rule);
-      return trials.map((t) => ({ rule: t.rule, score: t.score, n: t.n }));
-    }
-  };
+  async function diagnose() {
+    const out = { frame: window.top === window ? 'top' : 'iframe', version: VERSION };
+    try {
+      const p = await ensureNative();
+      out.native = p ? 'ok ' + (state.scale || 1).toFixed(2) + 'x' : 'FAIL';
+    } catch (e) { out.native = 'FAIL'; }
+    const qs = scan();
+    out.questions = qs.length;
+    out.options = qs[0] ? qs[0].options.length : 0;
+    out.stem = qs[0] ? qs[0].stem.slice(0, 40) : '';
+    out.from = qs[0] ? qs[0].from : '';
+    try {
+      const s = await chrome.runtime.sendMessage({ type: 'AI_SOUTI_GET_SETTINGS' });
+      out.apiKey = s && s.hasKey ? 'yes' : 'NO KEY';
+    } catch (e) { out.apiKey = '?'; }
+    console.log(TAG, '诊断', out);
+    try { await chrome.storage.local.set({ autoDiag: Object.assign({ at: Date.now(), url: location.href }, out) }); } catch (e) { /* ignore */ }
+    return out;
+  }
 
-  /* ---------- 浏览器级命令（chrome.commands 转发过来，键位可在 chrome://extensions/shortcuts 改） ---------- */
-  /* ---------- 作答守护：只识别 + 作答，翻页交给人 ---------- */
-  let watchTimer = null;
+  /* ---------- 守护：人翻页，这边跟着答 ---------- */
+  let watchTimer = 0;
   let watchSig = '';
 
   function stopWatch() {
     state.watching = false;
-    if (watchTimer) { clearInterval(watchTimer); watchTimer = null; }
+    if (watchTimer) { clearInterval(watchTimer); watchTimer = 0; }
   }
 
   function startWatch() {
     stopWatch();
     state.watching = true;
-    state.stop = false;                 // 上次的急停不再挡住这一轮守护
     watchSig = pageSig();
     watchTimer = setInterval(async () => {
-      if (!state.watching || state.running) return;
-      if (state.stop) return;
-      const qs = scan();
-      if (!qs.length) return;                 // 当前屏没有题（可能在加载）
+      if (!state.watching || state.running || state.stop) return;
       const sig = pageSig();
-      if (sig === watchSig) return;           // 还是同一屏
-      const fresh = qs.some((q) => q.options.length && !q.options.some((o) => (o.input && o.input.checked) || lookedSelected(o)));
-      if (!fresh) { watchSig = sig; return; } // 新屏但已经答过
+      if (sig === watchSig) return;
       watchSig = sig;
-      console.log(TAG, '检测到新的一屏，继续作答');
-      try { await runAll({ quiet: true }); } catch (e) { console.warn(TAG, '这一屏作答失败:', e.message); }
+      try { await runAll({ quiet: true }); } catch (e) { /* ignore */ }
       watchSig = pageSig();
-    }, 1200);
+    }, 1400);
   }
 
-  function startAuto() {
-    console.log(TAG, '收到自动答题命令，frame =', window.top === window ? 'top' : 'iframe');
+  async function startAuto() {
+    console.log(TAG, 'v' + VERSION + ' 开始，frame =', window.top === window ? 'top' : 'iframe');
     hideUI();
-    runAll({}).then((r) => {
-      console.log(TAG, '本屏完成', r);
-      if (r && r.stopped) {
-        console.warn(TAG, '这次是因为切屏提前收手（' + r.stopped + '），守护不启动。把考试页放回前台再按 Alt+Y。');
+    try {
+      const r = await runAll({});
+      console.log(TAG, '完成', { solved: r.solved, failed: r.failed.length, plan: r.plan });
+      if (r.stopped) {
+        console.warn(TAG, '提前收手（' + r.stopped + '）。把考试页放回前台、焦点留在页面上，再按 Alt+Y 继续。');
         return;
       }
-      startWatch();                 // 之后你手动翻页，我这边自动跟上
-      console.log(TAG, '守护已开启：你翻页，我作答；Alt+U 停止');
-    }).catch((err) => {
-      console.warn(TAG, '本屏作答失败:', err.message);
-      // 隐身/前台没准备好就不进守护：在后台答题本身就是一次切屏
-      if (/隐身补丁|不在前台/.test(err.message)) {
-        console.warn(TAG, '没进入答题状态：让考试页保持在前台、补丁装好后再按 Alt+Y');
-        return;
-      }
-      startWatch();                 // 仍然守着，等你翻到有题的页面
-    });
+      startWatch();
+    } catch (e) {
+      console.warn(TAG, '这一屏没跑起来：', e.message);
+      if (/识别到题目|不在前台|补丁/.test(e.message)) return;
+      startWatch();
+    }
   }
+
+  /* ============================================================
+   * 12. 对外 API
+   * ============================================================ */
+  window.__aisAuto = {
+    version: VERSION,
+    state,
+    scan,
+    run,
+    runAll,
+    calibrate,
+    preview,
+    diagnose,
+    ask,
+    askOne,
+    reportText,
+    saveReport,
+    startWatch,
+    stopWatch,
+    startAuto,
+    hideUI,
+    signal,
+    findCard,
+    nextScreen,
+    findNextBtn,
+    shouldAdvance,
+    progress,
+    advance: (qs) => nextScreen(qs || []),
+    learn,
+    loadSiteRule,
+    scanByRule,
+    outline,
+    ensureNative,
+    shotContent,
+    solveCanvas,
+    segmentAtoms,
+    collectAtoms,
+    cleanStem,
+    cleanOption,
+    resolveOptions,
+    stop: () => { state.stop = true; state.stopReason = 'manual'; stopWatch(); return 'stopping'; },
+    dump() {
+      const qs = scan();
+      console.table(qs.map((q) => ({
+        题号: q.index,
+        模式: q.mode,
+        题干来源: q.from,
+        题干: q.stem.slice(0, 36),
+        选项: q.options.length,
+        id: q.id
+      })));
+      console.log(TAG, 'plan =', state.plan);
+      return [{ rule: 'lca', score: qs.length * 10, n: qs.length }];
+    },
+    async report() {
+      try {
+        const r = await chrome.storage.local.get('autoReport');
+        if (r && r.autoReport) { console.log(TAG, r.autoReport.text); return r.autoReport; }
+      } catch (e) { /* ignore */ }
+      console.log(TAG, '还没有报告，先按 Alt+Y 跑一次');
+      return null;
+    }
+  };
+
+  /* ---------- 消息 ---------- */
   try {
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg && msg.type === 'AI_SOUTI_PING') {
-        sendResponse({ ready: true, running: Boolean(state.running) });
+        sendResponse({ ready: true, running: Boolean(state.running), auto: VERSION });
         return false;
       }
-      if (!msg || msg.type !== 'AI_SOUTI_AUTO_CMD') return;
-      if (msg.cmd === 'run') startAuto('native');
-      else if (msg.cmd === 'stop') { state.stop = true; stopWatch(); console.log(TAG, 'stopping'); }
-      else if (msg.cmd === 'preview') preview().then((n) => console.log(TAG, 'preview', n, 'questions'));
+      if (!msg || msg.type !== 'AI_SOUTI_AUTO_CMD') return false;
+      if (msg.cmd === 'run') startAuto();
+      else if (msg.cmd === 'stop') { state.stop = true; state.stopReason = 'manual'; stopWatch(); }
+      else if (msg.cmd === 'preview') preview();
+      return false;
     });
-  } catch (e) { /* 非扩展环境（自测页）忽略 */ }
+  } catch (e) { /* 非扩展环境 */ }
 
-  // 页面内不再抢任何按键：快捷键统一由 chrome.commands 分发
-  // Alt+X 截图 / Alt+V 面板 / Alt+Y 开始自动答题 / Alt+U 停止
-  console.log(TAG, 'ready：Alt+Y 开始自动答题，Alt+U 停止');
+  console.log(TAG, 'v' + VERSION + ' ready：Alt+Y 开始，Alt+U 停止');
 })();
