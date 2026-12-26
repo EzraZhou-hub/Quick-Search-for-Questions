@@ -112,7 +112,7 @@
       var a = lca.map(function (q) { return q.stem; }).sort().join('|');
       var b = rows.map(function (q) { return q.stem; }).sort().join('|');
       out.sameStems = a === b;
-      var r = await window.__aisAuto.runAll({});
+      var r = await window.__aisAuto.runAll({ pace: [0.05, 0.12] });
       out.solved = r.solved;
       out.failed = r.failed.length;
       var ok = 0;

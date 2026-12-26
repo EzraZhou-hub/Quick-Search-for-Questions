@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>fast exam - 快速模式：API 返回即填，题间 1~2 秒</title>
+<style>
+  body { font: 14px/1.7 system-ui, "Microsoft YaHei"; margin: 24px; max-width: 760px; }
+  .q { border: 1px solid #d8dde5; border-radius: 8px; padding: 12px 14px; margin-bottom: 14px; }
+  .stem { font-weight: 600; margin-bottom: 8px; }
+  .opt { display: block; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+  #bar { position: fixed; right: 16px; bottom: 16px; font: 12px/1.5 monospace; background: #111; color: #0f0; padding: 8px 10px; border-radius: 6px; white-space: pre-wrap; max-width: 46vw; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="bar">waiting</div>
+
+<script>
+  var POOL = [
+    ['下列哪个是质数？', ['4', '7', '9', '15'], 'B'],
+    ['1 公里等于多少米？', ['100', '500', '1000', '10000'], 'C'],
+    ['下列哪个是哺乳动物？', ['鲨鱼', '海豚', '鳄鱼', '青蛙'], 'B'],
+    ['HTTP 404 表示什么？', ['服务器错误', '资源不存在', '重定向', '请求超时'], 'B'],
+    ['二分查找时间复杂度？', ['O(n)', 'O(log n)', 'O(n^2)', 'O(1)'], 'B']
+  ];
+  var ANS = {};
+  POOL.forEach(function (p) { ANS[p[0]] = p[2]; });
+
+  var html = '';
+  POOL.forEach(function (p, i) {
+    html += '<div class="q"><div class="stem">' + (i + 1) + '. ' + p[0] + '</div>';
+    for (var k = 0; k < 4; k++) {
+      var L = 'ABCD'.charAt(k);
+      html += '<label class="opt"><input type="radio" name="q' + i + '" value="' + L + '"> ' + L + '. ' + p[1][k] + '</label>';
+    }
+    html += '</div>';
+  });
+  document.getElementById('app').innerHTML = html;
+
+  window.__landAt = [];
+  window.__apiDoneAt = 0;
+  document.addEventListener('change', function (e) {
+    var inp = e.target;
+    if (!inp || inp.type !== 'radio') return;
+    window.__landAt.push({ t: performance.now(), name: inp.name, value: inp.value, apiDoneAt: window.__apiDoneAt });
+  });
+
+  window.chrome = {
+    runtime: {
+      connect: function () {
+        var port = {
+          _cb: null,
+          postMessage: function (msg) {
+            var text = String((msg && msg.text) || '');
+            var HEAD = '题目（JSON 数组，i 是题号）：\n';
+            var s = text.indexOf(HEAD);
+            var e = text.indexOf('\n\n逐题作答', s);
+            var items = [];
+            try { items = JSON.parse(text.slice(s + HEAD.length, e)); } catch (err) { items = []; }
+            var answers = items.map(function (it) {
+              return { i: it.i, answer: [ANS[String(it.stem || '').trim()] || 'A'], answerText: '', confidence: 0.95 };
+            });
+            var payload = JSON.stringify({ answers: answers });
+            setTimeout(function () {
+              window.__apiDoneAt = performance.now();
+              if (port._cb) port._cb({ type: 'done', text: payload });
+            }, 10);
+          },
+          onMessage: { addListener: function (fn) { port._cb = fn; } },
+          onDisconnect: { addListener: function () {} },
+          disconnect: function () {}
+        };
+        return port;
+      },
+      sendMessage: function () { return Promise.resolve({}); },
+      storage: { local: { get: function () { return Promise.resolve({}); }, set: function () { return Promise.resolve(); } } }
+    }
+  };
+</script>
+<script src="../content/auto.js"></script>
+<script>
+  window.addEventListener('load', async function () {
+    var bar = document.getElementById('bar');
+    var A = window.__aisAuto;
+
+    // 标准模式的 dwell 分布保持原样（2.2~42 秒）
+    var human = [];
+    for (var i = 0; i < 300; i++) human.push(A.dwell({ stem: '下列哪个是质数？', options: [1, 2, 3, 4] }));
+    human.sort(function (a, b) { return a - b; });
+
+    // 快速模式：dwell 必须为 0（API 返回即填）
+    var keep = A.state.prefs.autoPace;
+    A.state.prefs.autoPace = 'fast';
+    var fastDwell = A.dwell({ stem: '下列哪个是质数？', options: [1, 2, 3, 4] });
+    A.state.prefs.autoPace = keep;
+
+    var t0 = performance.now();
+    var r = await A.runAll({ pace: 'fast' });
+    var total = Math.round(performance.now() - t0);
+
+    var lands = window.__landAt.slice();
+    var gaps = [];
+    for (var j = 1; j < lands.length; j++) gaps.push(Math.round(lands[j].t - lands[j - 1].t));
+    var firstDelay = lands.length ? Math.round(lands[0].t - lands[0].apiDoneAt) : -1;
+
+    var correct = 0;
+    POOL.forEach(function (p, idx) {
+      var on = document.querySelector('input[name="q' + idx + '"]:checked');
+      if (on && on.value === p[2]) correct += 1;
+    });
+
+    window.__result = {
+      detected: A.state.stats.detected,
+      solved: r.solved,
+      failed: r.failed.length,
+      correct: correct,
+      lands: lands.length,
+      gaps: gaps,
+      firstDelay: firstDelay,
+      fastDwell: fastDwell,
+      humanMin: human[0],
+      humanMax: human[human.length - 1],
+      total: total,
+      report: A.reportText()
+    };
+    bar.textContent = 'solved ' + r.solved + ' / correct ' + correct + ' / gaps ' + gaps.join(',') +
+      ' / firstDelay ' + firstDelay + ' / fastDwell ' + fastDwell + ' / total ' + total;
+    document.title = 'DONE';
+  });
+</script>
+</body>
+</html>

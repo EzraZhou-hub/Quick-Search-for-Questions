@@ -129,6 +129,8 @@ const els = {
   autoSearch: $('autoSearch'),
   autoBlurStop: $('autoBlurStop'),
   autoAdvance: $('autoAdvance'),
+  autoPaceHuman: $('autoPaceHuman'),
+  autoPaceFast: $('autoPaceFast'),
   autoGui: $('autoGui'),
   refreshReport: $('refreshReport'),
   autoReportBox: $('autoReportBox'),
@@ -157,6 +159,7 @@ let defaults = {
   autoSearch: false,
   autoBlurStop: false,
   autoAdvance: true,
+  autoPace: 'human',
   autoGui: true,
   autoHidden: 'auto',
   autoBatch: 6,
@@ -265,6 +268,8 @@ async function init() {
   els.autoSearch.checked = current.autoSearch === true;
   els.autoBlurStop.checked = current.autoBlurStop === true;
   els.autoAdvance.checked = current.autoAdvance === true;
+  els.autoPaceHuman.checked = current.autoPace !== 'fast' && current.autoPace !== 'off';
+  els.autoPaceFast.checked = !els.autoPaceHuman.checked;
   els.autoGui.checked = current.autoGui !== false;
   els.autoBatch.value = String(Math.min(20, Math.max(1, Number(current.autoBatch) || 6)));
   els.autoBatchVal.textContent = els.autoBatch.value;
@@ -417,6 +422,7 @@ function readForm() {
     autoSearch: els.autoSearch.checked,
     autoBlurStop: els.autoBlurStop.checked,
     autoAdvance: els.autoAdvance.checked,
+    autoPace: els.autoPaceFast.checked ? 'fast' : 'human',
     autoGui: els.autoGui.checked,
     autoBatch: Math.min(20, Math.max(1, Math.round(Number(els.autoBatch.value) || 6))),
     autoConfidence: Math.max(0, Number(els.autoConfidence.value) || 0),

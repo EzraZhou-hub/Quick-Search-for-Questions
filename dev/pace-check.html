@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>pace check - 作答节奏分布</title>
+<style>
+  body { font: 14px/1.7 system-ui, "Microsoft YaHei"; margin: 24px; background: #f4f7fc; }
+  pre { background: #0f172a; color: #a5f3fc; padding: 14px; border-radius: 8px; font: 12px/1.7 ui-monospace, monospace; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<pre id="out">running...</pre>
+<script src="../content/auto.js"></script>
+<script>
+  window.addEventListener('load', function () {
+    var A = window.__aisAuto;
+    function sample(stem, n) {
+      var q = { stem: stem, options: new Array(n).fill({ text: 'x' }) };
+      var arr = [];
+      for (var i = 0; i < 400; i++) arr.push(A.dwell(q));
+      arr.sort(function (a, b) { return a - b; });
+      var pick = function (p) { return arr[Math.floor(arr.length * p)]; };
+      var sum = arr.reduce(function (a, b) { return a + b; }, 0);
+      return {
+        min: arr[0], p10: pick(0.1), p50: pick(0.5), p90: pick(0.9), max: arr[arr.length - 1],
+        avg: Math.round(sum / arr.length)
+      };
+    }
+    var short4 = sample('下列哪个是质数？', 4);
+    var long4 = sample('阅读下面这段材料，回答后面的问题。'.repeat(14), 4);
+    var out = { short: short4, long: long4 };
+    window.__result = out;
+    document.getElementById('out').textContent = JSON.stringify(out, null, 2);
+    document.title = 'DONE';
+  });
+</script>
+</body>
+</html>

@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>istrusted exam - 页面只认真实事件，验 GUI 兜底</title>
+<style>
+  body { font: 14px/1.7 system-ui, "Microsoft YaHei"; margin: 24px; background: #f4f7fc; max-width: 760px; }
+  .q { background: #fff; border: 1px solid #dde3ec; border-radius: 8px; padding: 12px 14px; margin-bottom: 12px; }
+  .stem { font-weight: 600; margin-bottom: 8px; }
+  .opt { padding: 5px 8px; border-radius: 6px; cursor: pointer; }
+  .opt:hover { background: #f2f5fa; }
+  .opt.selected { background: #dbeafe; outline: 1px solid #60a5fa; }
+  #bar { position: fixed; right: 16px; bottom: 16px; font: 12px/1.5 monospace; background: #111; color: #0f0; padding: 8px 10px; border-radius: 6px; white-space: pre-wrap; max-width: 48vw; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="bar">waiting</div>
+
+<script>
+  /* 真实考试系统里常见的写法：只认浏览器产生的事件（isTrusted）。
+     脚本合成的 click、pointerdown 一律丢——DOM 那条路在这里彻底走不通。 */
+  var POOL = [
+    ['下列哪个是质数？', ['4', '7', '9'], 'B'],
+    ['HTTP 404 表示什么？', ['资源不存在', '服务器错误', '请求超时'], 'A'],
+    ['下列哪个不属于操作系统？', ['Windows', 'MySQL', 'Linux'], 'B'],
+    ['1 公里等于多少米？', ['100', '1000', '10000'], 'B']
+  ];
+  var ANSWER = {};
+  POOL.forEach(function (p) { ANSWER[p[0]] = p[2]; });
+
+  var html = '';
+  POOL.forEach(function (p, i) {
+    html += '<div class="q"><div class="stem">第 ' + (i + 1) + ' 题：' + p[0] + '</div>';
+    p[1].forEach(function (t, k) {
+      html += '<div class="opt" role="radio" aria-checked="false">' + 'ABCD'.charAt(k) + '. ' + t + '</div>';
+    });
+    html += '</div>';
+  });
+  document.getElementById('app').innerHTML = html;
+
+  window.__rejected = 0;    // 被 isTrusted 挡掉的合成事件次数
+  window.__trusted = 0;     // 由"真实输入"完成的选中次数
+
+  function select(box, o) {
+    Array.prototype.forEach.call(box.querySelectorAll('.opt'), function (x) {
+      x.classList.remove('selected');
+      x.setAttribute('aria-checked', 'false');
+    });
+    o.classList.add('selected');
+    o.setAttribute('aria-checked', 'true');
+  }
+
+  document.addEventListener('click', function (e) {
+    var o = e.target.closest && e.target.closest('.opt');
+    if (!o) return;
+    if (!e.isTrusted) { window.__rejected += 1; return; }   // ← 就是这一行
+    select(o.closest('.q'), o);
+    window.__trusted += 1;
+  });
+
+  /* 假的 native 宿主：收到 click 就按坐标找到那个选项，直接完成选中（等价于真实点击命中） */
+  window.__hits = [];
+  window.__nativeScreen = { w: window.screen.width, h: window.screen.height };
+
+  /* 宿主拿到的是"物理屏幕坐标"；这里按同一套换算反推回页面坐标，
+     等价于操作系统在该点做命中测试。 */
+  function toClient(x, y) {
+    var s = (window.__nativeScreen.w && window.screen.width) ? (window.__nativeScreen.w / window.screen.width) : 1;
+    var bw = (window.outerWidth - window.innerWidth) / 2;
+    var th = (window.outerHeight - window.innerHeight) - bw;
+    return { x: x / s - (window.screenX + bw), y: y / s - (window.screenY + th) };
+  }
+
+  function clickAt(sx, sy) {
+    var p = toClient(sx, sy);
+    var x = p.x;
+    var y = p.y;
+    var best = null;
+    var bestD = 1e9;
+    document.querySelectorAll('.opt').forEach(function (o) {
+      var r = o.getBoundingClientRect();
+      if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) { best = o; bestD = 0; return; }
+      var dx = x - (r.left + r.width / 2);
+      var dy = y - (r.top + r.height / 2);
+      var d = Math.sqrt(dx * dx + dy * dy);
+      if (d < bestD) { bestD = d; best = o; }
+    });
+    window.__hits.push({ sx: sx, sy: sy, cx: Math.round(x), cy: Math.round(y), best: best ? best.textContent.trim().slice(0, 8) : null, d: Math.round(bestD) });
+    if (!best || bestD > 80) return false;
+    select(best.closest('.q'), best);
+    window.__trusted += 1;
+    return true;
+  }
+
+  window.chrome = {
+    runtime: {
+      connect: function () {
+        var port = {
+          _cb: null,
+          postMessage: function (msg) {
+            var text = String((msg && msg.text) || '');
+            var HEAD = '题目（JSON 数组，i 是题号）：\n';
+            var s = text.indexOf(HEAD);
+            var e = text.indexOf('\n\n逐题作答', s);
+            var items = [];
+            try { items = JSON.parse(text.slice(s + HEAD.length, e)); } catch (err) { items = []; }
+            var answers = items.map(function (it) {
+              var stem = String(it.stem || '').replace(/^第\s*\d+\s*题\s*[:：]\s*/, '').trim();
+              return { i: it.i, answer: [ANSWER[stem] || 'A'], answerText: '', confidence: 0.92 };
+            });
+            setTimeout(function () { if (port._cb) port._cb({ type: 'done', text: JSON.stringify({ answers: answers }) }); }, 5);
+          },
+          onMessage: { addListener: function (fn) { port._cb = fn; } },
+          onDisconnect: { addListener: function () {} },
+          disconnect: function () {}
+        };
+        return port;
+      },
+      sendMessage: function (msg) {
+        if (msg && msg.type === 'AI_SOUTI_AUTO_NATIVE') {
+          var op = msg.op || {};
+          if (op.kind === 'ping') {
+            window.__nativeScreen = { w: window.screen.width, h: window.screen.height };
+            return Promise.resolve({
+              ok: true,
+              screen: window.__nativeScreen,
+              cursor: { x: 0, y: 0 }
+            });
+          }
+          if (op.kind === 'click') {
+            var ok = clickAt(op.x, op.y);
+            return Promise.resolve(ok ? { ok: true, at: { x: op.x, y: op.y } } : { ok: false, error: 'no target' });
+          }
+          return Promise.resolve({ ok: false, error: 'unsupported ' + op.kind });
+        }
+        return Promise.resolve({ ok: true });
+      },
+      storage: { local: { get: function () { return Promise.resolve({}); }, set: function () { return Promise.resolve(); } } }
+    }
+  };
+</script>
+<script src="../content/auto.js"></script>
+<script>
+  window.addEventListener('load', async function () {
+    var out = {};
+    try {
+      var rows = window.__aisAuto.scan();
+      out.detected = rows.length;
+      var r = await window.__aisAuto.runAll({ pace: [0.05, 0.12] });
+      out.solved = r.solved;
+      out.failed = r.failed.length;
+      out.escalated = window.__aisAuto.state.stats.escalated;
+      out.nativeDown = window.__aisAuto.state.nativeDown;
+      out.rejected = window.__rejected;
+      out.trusted = window.__trusted;
+      var ok = 0;
+      document.querySelectorAll('.q').forEach(function (q) {
+        var stem = q.querySelector('.stem').textContent.replace(/^第\s*\d+\s*题\s*[:：]\s*/, '').trim();
+        var sel = q.querySelector('.opt.selected');
+        if (sel && sel.textContent.trim().charAt(0) === ANSWER[stem]) ok++;
+      });
+      out.correct = ok;
+      out.hits = (window.__hits || []).map(function (h) { return { cy: h.cy, best: h.best, d: h.d }; });
+      out.geom = { sx: window.screenX, sy: window.screenY, ow: window.outerWidth, iw: window.innerWidth, sw: window.screen.width };
+    } catch (e) {
+      out.error = e.message;
+    }
+    window.__result = out;
+    document.getElementById('bar').textContent = JSON.stringify(out, null, 1);
+    document.title = 'DONE';
+  });
+</script>
+</body>
+</html>

@@ -120,6 +120,26 @@
           <span>允许单题升级到真实鼠标（DOM 点不动 / canvas 题；需要装原生宿主）</span>
         </label>
         <div class="field">
+          <label>答题速度</label>
+          <div class="pace-modes" role="radiogroup" aria-label="答题速度">
+            <label class="pace-card">
+              <input type="radio" name="autoPace" id="autoPaceHuman" value="human">
+              <span class="pace-body">
+                <span class="pace-title">标准模式 <em>当前版</em></span>
+                <span class="pace-desc">先按题干长度模拟“读题”，再填答案；每题停留 2～42 秒，贴近真人节奏。</span>
+              </span>
+            </label>
+            <label class="pace-card">
+              <input type="radio" name="autoPace" id="autoPaceFast" value="fast">
+              <span class="pace-body">
+                <span class="pace-title">快速模式 <em>1～2 秒/题</em></span>
+                <span class="pace-desc">API 返回答案后立刻填写，随后只等 1～2 秒就进入下一题；适合限时练习、模拟卷。</span>
+              </span>
+            </label>
+          </div>
+          <p class="hint">服务端能看到的不是“点了什么”，而是“每隔多久点一次”。整卷秒答最容易显眼；日常练习可用快速模式，正式考试建议标准模式。</p>
+        </div>
+        <div class="field">
           <div class="label-row">
             <label for="autoBatch">每次提问的题数</label>
             <span class="pill" id="autoBatchVal">6</span>

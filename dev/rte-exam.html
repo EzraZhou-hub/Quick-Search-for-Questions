@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>rte exam - 富文本编辑器（designMode iframe）里的简答</title>
+<style>
+  body { font: 14px/1.7 system-ui, "Microsoft YaHei"; margin: 24px; background: #f4f7fc; max-width: 780px; }
+  .q { background: #fff; border: 1px solid #dde3ec; border-radius: 8px; padding: 12px 14px; margin-bottom: 12px; }
+  .stem { font-weight: 600; margin-bottom: 8px; }
+  .opt { display: block; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+  .opt.selected { background: #dbeafe; }
+  .ed-wrap { border: 1px solid #dde3ec; border-radius: 6px; overflow: hidden; }
+  .ed-wrap iframe { display: block; width: 100%; height: 120px; border: 0; }
+  #out { font: 12px/1.6 monospace; background: #0f172a; color: #a5f3fc; padding: 10px; border-radius: 6px; white-space: pre-wrap; }
+  #bar { position: fixed; right: 16px; bottom: 16px; font: 12px/1.5 monospace; background: #111; color: #0f0; padding: 8px 10px; border-radius: 6px; white-space: pre-wrap; max-width: 46vw; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div class="q">
+    <div class="stem">下列哪个是质数？</div>
+    <label class="opt"><input type="radio" name="q1" value="A"><span>A. 4</span></label>
+    <label class="opt"><input type="radio" name="q1" value="B"><span>B. 7</span></label>
+    <label class="opt"><input type="radio" name="q1" value="C"><span>C. 9</span></label>
+  </div>
+
+  <div class="q">
+    <div class="stem">简答：简述 HTTP 与 HTTPS 的主要区别。</div>
+    <div class="ed-wrap"><iframe id="editor"></iframe></div>
+  </div>
+
+  <button id="submit">交卷</button>
+  <pre id="out">未提交</pre>
+</div>
+<div id="bar">waiting</div>
+
+<script>
+  /* 造一个 TinyMCE / UEditor 那种形态的编辑区：about:blank iframe + designMode=on，
+     内容由编辑器自己维护（这里用一个内部变量模拟"编辑器的内部模型"）。 */
+  var frame = document.getElementById('editor');
+  var doc = frame.contentDocument;
+  doc.open();
+  doc.write('<!doctype html><html><body style="margin:0;padding:8px;font:14px system-ui"></body></html>');
+  doc.close();
+  doc.designMode = 'on';
+
+  var MODEL = '';   // 模拟编辑器内部状态：只认 keyup / input 这类"真实输入"事件
+  doc.addEventListener('input', function () { MODEL = doc.body.textContent || ''; });
+  doc.addEventListener('keyup', function () { MODEL = doc.body.textContent || ''; });
+
+  document.getElementById('submit').addEventListener('click', function () {
+    document.getElementById('out').textContent =
+      'DOM 里的文本：' + JSON.stringify((doc.body.textContent || '').trim()) +
+      '\n编辑器模型里的文本：' + JSON.stringify(MODEL.trim()) +
+      '\n一致：' + ((doc.body.textContent || '').trim() === MODEL.trim());
+  });
+
+  var ANSWER = {
+    '下列哪个是质数？': 'B',
+    '简答：简述 HTTP 与 HTTPS 的主要区别。': 'HTTPS 是 HTTP 加上 TLS 加密，默认 443 端口'
+  };
+
+  document.addEventListener('click', function (e) {
+    var o = e.target.closest && e.target.closest('.opt');
+    if (!o) return;
+    var box = o.closest('.q');
+    Array.prototype.forEach.call(box.querySelectorAll('.opt'), function (x) { x.classList.remove('selected'); });
+    o.classList.add('selected');
+  });
+
+  window.chrome = {
+    runtime: {
+      connect: function () {
+        var port = {
+          _cb: null,
+          postMessage: function (msg) {
+            var text = String((msg && msg.text) || '');
+            var HEAD = '题目（JSON 数组，i 是题号）：\n';
+            var s = text.indexOf(HEAD);
+            var e = text.indexOf('\n\n逐题作答', s);
+            var items = [];
+            try { items = JSON.parse(text.slice(s + HEAD.length, e)); } catch (err) { items = []; }
+            var answers = items.map(function (it) {
+              var v = ANSWER[String(it.stem || '').trim()] || '';
+              var isLetter = v.length === 1 && /[A-H]/.test(v);
+              return isLetter
+                ? { i: it.i, answer: [v], answerText: '', confidence: 0.93 }
+                : { i: it.i, answer: [], answerText: v, confidence: 0.9 };
+            });
+            setTimeout(function () { if (port._cb) port._cb({ type: 'done', text: JSON.stringify({ answers: answers }) }); }, 5);
+          },
+          onMessage: { addListener: function (fn) { port._cb = fn; } },
+          onDisconnect: { addListener: function () {} },
+          disconnect: function () {}
+        };
+        return port;
+      },
+      sendMessage: function () { return Promise.resolve({ ok: true }); },
+      storage: { local: { get: function () { return Promise.resolve({}); }, set: function () { return Promise.resolve(); } } }
+    }
+  };
+</script>
+<script src="../content/auto.js"></script>
+<script>
+  window.addEventListener('load', async function () {
+    var out = {};
+    try {
+      var rows = window.__aisAuto.scan();
+      out.detected = rows.length;
+      out.modes = rows.map(function (q) { return q.mode + ':' + (q.fields || []).length + ':' + q.stem.slice(0, 16); });
+      var r = await window.__aisAuto.runAll({ pace: [0.05, 0.12] });
+      out.solved = r.solved;
+      out.failed = r.failed.length;
+      document.getElementById('submit').click();          // 模拟交卷，读编辑器里的内容
+      out.dom = (doc.body.textContent || '').trim();
+      out.model = MODEL.trim();
+      out.same = out.dom === out.model;
+      out.checked = Array.prototype.map.call(document.querySelectorAll('input:checked'), function (i) { return i.name + '=' + i.value; });
+    } catch (e) {
+      out.error = e.message;
+    }
+    window.__result = out;
+    document.getElementById('bar').textContent = JSON.stringify(out, null, 1);
+    document.title = 'DONE';
+  });
+</script>
+</body>
+</html>

@@ -35,6 +35,7 @@
   let rawElementFromPoint = null;
   let rawHiddenGetter = null;
   let rawStateGetter = null;
+  let rawFullscreenGetter = null;
 
   /* ---------------- 基础工具 ---------------- */
 
@@ -114,10 +115,25 @@
 
   const EXIT_TYPES = { mouseleave: 1, mouseout: 1, pointerleave: 1, pointerout: 1 };
 
+  try {
+    rawFullscreenGetter = Object.getOwnPropertyDescriptor(Document.prototype, 'fullscreenElement').get;
+  } catch (e) { /* ignore */ }
+
+  /**
+   * 真实失焦发生的时间点。窗口一失焦，当前聚焦元素会收到一次冒泡的 focusout，
+   * 检测脚本只要在 document 上监听 focusout 就能绕开 blur/focus 的屏蔽。
+   * 所以这里自己记一笔（用原生 addEventListener，页面看不见），
+   * 只在这之后的 600ms 内吞掉 focusout/focusin —— 页内正常换焦点照常放行。
+   */
+  let realBlurAt = 0;
+
   function needsGuard(type, target) {
     if (type === 'visibilitychange' || type === 'webkitvisibilitychange') return true;
     if (type === 'pagehide' || type === 'pageshow' || type === 'freeze' || type === 'resume') return true;
+    if (type === 'fullscreenchange' || type === 'webkitfullscreenchange') return true;
     if (type === 'blur' || type === 'focus') return isDocOrWin(target);
+    // 窗口失焦时，当前聚焦的元素还会收到一次冒泡的 focusout；不少检测就靠这个绕开 blur
+    if (type === 'focusout' || type === 'focusin') return isDocOrWin(target);
     if (EXIT_TYPES[type]) return isDocOrWin(target);
     return false;
   }
@@ -130,14 +146,55 @@
     };
     const exitLike = !!EXIT_TYPES[type];
 
+    const focusExitLike = (type === 'focusout' || type === 'focusin');
+    const fsLike = (type === 'fullscreenchange' || type === 'webkitfullscreenchange');
+
     return function (event) {
+      // 退出全屏：照吞。进入全屏：放行，页面自己的按钮状态才不会坏
+      if (fsLike) {
+        let cur = null;
+        try { cur = rawFullscreenGetter ? rawFullscreenGetter.call(doc) : null; } catch (e) { cur = null; }
+        if (cur) return invoke(this, event);
+        return undefined;
+      }
       // 鼠标在页面内部移动（relatedTarget 非空）时照常放行，只吞掉「移出窗口」
       if (exitLike && event && event.relatedTarget) return invoke(this, event);
+      // 只有在"真失焦刚发生"的窗口期内才吞；平时页内换焦点必须放行，
+      // 否则表单校验、下拉收合这类正常逻辑会坏掉
+      if (focusExitLike) {
+        if (Date.now() - realBlurAt < 600) return undefined;
+        return invoke(this, event);
+      }
       return undefined;
     };
   }
 
+  /**
+   * 浏览器自己会因为 Permissions Policy 拒绝的事件：
+   * 现在的 Chrome 里 unload 就是其中之一（"Permissions policy violation: unload is not allowed"）。
+   * 原生调用会照常拒绝、但会打一条 violation —— 而这条日志的调用栈最内层是原生、
+   * 下一层是我们的包装函数，于是告警被算到 stealth.js 头上，看着像扩展的 bug。
+   * 既然注册本来就无效，直接不转发：行为等价，日志也不再误伤。
+   */
+  const POLICY_TYPES = { unload: 1 };
+
+  /**
+   * 只在这一类事件"确实被策略禁止"时才跳过。
+   * document.featurePolicy.allowsFeature('unload') 能直接问出来：
+   *   普通页面 → true（照常注册，页面自己的 unload 不受影响）
+   *   设了 Permissions-Policy: unload=() 的站点（deepseek 就是）→ false（注册本就无效）
+   */
+  function policyBlocks(type) {
+    if (!POLICY_TYPES[type]) return false;
+    try {
+      const fp = document.featurePolicy;
+      if (fp && typeof fp.allowsFeature === 'function') return fp.allowsFeature(type) === false;
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+
   EventTarget.prototype.addEventListener = stamp(function addEventListener(type, listener, options) {
+    if (policyBlocks(type)) return undefined;
     try {
       if (listener && needsGuard(type, this)) {
         const cached = recall(listener, this, type);
@@ -157,6 +214,14 @@
     } catch (e) { /* ignore */ }
     return rawRemove.call(this, type, listener, options);
   });
+
+  // 内部记录：真实 blur / 真实隐藏。用 rawAdd 绕开自己的包装，页面看不到这两个监听器
+  try {
+    rawAdd.call(win, 'blur', function () { realBlurAt = Date.now(); }, true);
+    rawAdd.call(doc, 'visibilitychange', function () {
+      if (rawHiddenGetter && rawHiddenGetter.call(doc)) realBlurAt = Date.now();
+    }, true);
+  } catch (e) { /* ignore */ }
 
   /* ---------------- 2. onX 属性槽位 ---------------- */
 
@@ -183,7 +248,10 @@
   // 注意：window 上的 onblur / onfocus 是 window 自己的属性（不是 Window.prototype 上的），
   // 改 prototype 会被实例字段遮住，所以直接改实例。
   ['onblur', 'onfocus', 'onpagehide', 'onpageshow'].forEach((p) => guardSlot(win, p));
-  ['onvisibilitychange', 'onwebkitvisibilitychange', 'onmouseleave', 'onmouseout'].forEach((p) => guardSlot(doc, p));
+  ['onvisibilitychange', 'onwebkitvisibilitychange', 'onmouseleave', 'onmouseout',
+   'onfocusin', 'onfocusout', 'onfullscreenchange', 'onwebkitfullscreenchange',
+   'onfreeze', 'onresume'].forEach((p) => guardSlot(doc, p));
+  ['onfocusin', 'onfocusout'].forEach((p) => guardSlot(win, p));
 
   /* ---------------- 3. 状态伪造 ---------------- */
 
@@ -235,6 +303,25 @@
     if (typeof window.getScreenDetails === 'function') {
       window.getScreenDetails = stamp(function getScreenDetails() {
         return Promise.resolve({ screens: [window.screen], currentScreen: window.screen });
+      });
+    }
+  } catch (e) { /* ignore */ }
+
+  /* ---------------- 3.3 全屏状态伪造 ----------------
+   * 很多考试系统强制全屏，再监听 fullscreenchange 判断「考生是不是按 Esc 退出了」。
+   * 退出后 document.fullscreenElement 变成 null，这是最直接的证据。
+   * 这里：一旦进过全屏，之后读到的永远不是 null（看起来还在全屏）。
+   */
+  try {
+    if (rawFullscreenGetter) {
+      let everFull = false;
+      rawAdd.call(doc, 'fullscreenchange', function () {
+        try { if (rawFullscreenGetter.call(doc)) everFull = true; } catch (e) { /* ignore */ }
+      }, true);
+      fakeGetter(Document.prototype, 'fullscreenElement', function () {
+        const el = rawFullscreenGetter.call(this);
+        if (el) return el;
+        return everFull ? this.documentElement : null;
       });
     }
   } catch (e) { /* ignore */ }

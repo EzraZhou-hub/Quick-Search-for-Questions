@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>fill exam - 填空 / 多空 / contenteditable 简答</title>
+<style>
+  body { font: 14px/1.7 system-ui, "Microsoft YaHei"; margin: 24px; background: #f4f7fc; max-width: 780px; }
+  .q { background: #fff; border: 1px solid #dde3ec; border-radius: 8px; padding: 12px 14px; margin-bottom: 12px; }
+  .stem { font-weight: 600; margin-bottom: 8px; }
+  .opt { display: block; padding: 4px 6px; border-radius: 6px; cursor: pointer; }
+  .opt.selected { background: #dbeafe; }
+  .iw { margin-top: 6px; }
+  input[type=text] { width: 120px; padding: 3px 6px; }
+  .ed { min-height: 54px; border: 1px solid #dde3ec; border-radius: 6px; padding: 6px 8px; }
+  .ed:empty::before { content: '请输入答案'; color: #b6c2d4; }
+  #bar { position: fixed; right: 16px; bottom: 16px; font: 12px/1.5 monospace; background: #111; color: #0f0; padding: 8px 10px; border-radius: 6px; white-space: pre-wrap; max-width: 46vw; }
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="bar">waiting</div>
+<script>
+  /* 刻意做成三种形态：
+     1. 单空 + 输入框直接挂在题干容器里
+     2. 双空 + 两个输入框包在一层 .iw 里（同一个容器 → 一道题）
+     3. 简答 + contenteditable 的 div（没有 input，没有 value） */
+  document.getElementById('app').innerHTML =
+    '<div class="q" id="q1">' +
+      '<div class="stem">下列哪个是质数？</div>' +
+      '<label class="opt"><input type="radio" name="q1" value="A"><span>A. 4</span></label>' +
+      '<label class="opt"><input type="radio" name="q1" value="B"><span>B. 7</span></label>' +
+      '<label class="opt"><input type="radio" name="q1" value="C"><span>C. 9</span></label>' +
+    '</div>' +
+
+    '<div class="q" id="q2">' +
+      '<div class="stem">填空：1 公里等于 ______ 米。</div>' +
+      '<div class="iw"><input type="text" placeholder="请输入答案"></div>' +
+    '</div>' +
+
+    '<div class="q" id="q3">' +
+      '<div class="stem">填空：一个三角形有 ______ 条边、______ 个内角。</div>' +
+      '<div class="iw"><input type="text" placeholder="第一个空"> <input type="text" placeholder="第二个空"></div>' +
+    '</div>' +
+
+    '<div class="q" id="q4">' +
+      '<div class="stem">简答：简述 HTTP 与 HTTPS 的主要区别。</div>' +
+      '<div class="ed" contenteditable="true"></div>' +
+    '</div>' +
+
+    '<div class="q" id="q5">' +
+      '<div class="stem">下列哪个不属于操作系统？</div>' +
+      '<label class="opt"><input type="radio" name="q5" value="A"><span>A. Windows</span></label>' +
+      '<label class="opt"><input type="radio" name="q5" value="B"><span>B. MySQL</span></label>' +
+      '<label class="opt"><input type="radio" name="q5" value="C"><span>C. Linux</span></label>' +
+    '</div>';
+
+  var ANSWER = {
+    '下列哪个是质数？': 'B',
+    '填空：1 公里等于 ______ 米。': '1000',
+    '填空：一个三角形有 ______ 条边、______ 个内角。': '3，3',
+    '简答：简述 HTTP 与 HTTPS 的主要区别。': 'HTTPS 是 HTTP 加 TLS 加密传输',
+    '下列哪个不属于操作系统？': 'B'
+  };
+
+  document.addEventListener('click', function (e) {
+    var o = e.target.closest && e.target.closest('.opt');
+    if (!o) return;
+    var box = o.closest('.q');
+    Array.prototype.forEach.call(box.querySelectorAll('.opt'), function (x) { x.classList.remove('selected'); });
+    o.classList.add('selected');
+  });
+
+  window.__asks = 0;
+  window.chrome = {
+    runtime: {
+      connect: function () {
+        var port = {
+          _cb: null,
+          postMessage: function (msg) {
+            window.__asks++;
+            var text = String((msg && msg.text) || '');
+            var HEAD = '题目（JSON 数组，i 是题号）：\n';
+            var s = text.indexOf(HEAD);
+            var e = text.indexOf('\n\n逐题作答', s);
+            var items = [];
+            try { items = JSON.parse(text.slice(s + HEAD.length, e)); } catch (err) { items = []; }
+            var answers = items.map(function (it) {
+              var stem = String(it.stem || '').trim();
+              var v = ANSWER[stem];
+              if (!v) {
+                for (var k in ANSWER) { if (stem.indexOf(k) === 0 || k.indexOf(stem) === 0) { v = ANSWER[k]; break; } }
+              }
+              var isLetter = v && v.length === 1 && /[A-H]/.test(v);
+              return isLetter
+                ? { i: it.i, answer: [v], answerText: '', confidence: 0.93 }
+                : { i: it.i, answer: [], answerText: v || '', confidence: 0.9 };
+            });
+            setTimeout(function () { if (port._cb) port._cb({ type: 'done', text: JSON.stringify({ answers: answers }) }); }, 5);
+          },
+          onMessage: { addListener: function (fn) { port._cb = fn; } },
+          onDisconnect: { addListener: function () {} },
+          disconnect: function () {}
+        };
+        return port;
+      },
+      sendMessage: function () { return Promise.resolve({ ok: true }); },
+      storage: { local: { get: function () { return Promise.resolve({}); }, set: function () { return Promise.resolve(); } } }
+    }
+  };
+</script>
+<script src="../content/auto.js"></script>
+<script>
+  window.addEventListener('load', async function () {
+    var out = {};
+    try {
+      var rows = window.__aisAuto.scan();
+      out.detected = rows.length;
+      out.rows = rows.map(function (q) {
+        return { stem: q.stem.slice(0, 24), mode: q.mode, opts: q.options.length, fields: (q.fields || []).length };
+      });
+      var r = await window.__aisAuto.runAll({ pace: [0.05, 0.12] });
+      out.solved = r.solved;
+      out.failed = r.failed.length;
+      out.single = document.querySelector('#q2 input').value;
+      out.multi = Array.prototype.map.call(document.querySelectorAll('#q3 input'), function (i) { return i.value; });
+      out.ed = document.querySelector('#q4 .ed').textContent.trim();
+      out.checked = Array.prototype.map.call(document.querySelectorAll('input:checked'), function (i) { return i.name + '=' + i.value; });
+    } catch (e) {
+      out.error = e.message;
+    }
+    window.__result = out;
+    document.getElementById('bar').textContent = JSON.stringify(out, null, 1);
+    document.title = 'DONE';
+  });
+</script>
+</body>
+</html>

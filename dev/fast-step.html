@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>fast step - 快速模式：一题一面，填完等 1~2 秒自动下一题</title>
+<style>
+  body { font: 14px/1.7 system-ui, "Microsoft YaHei"; margin: 24px; background: #eef1f6; }
+  #app { max-width: 680px; margin: 0 auto; background: #fff; border: 1px solid #dde3ec; border-radius: 10px; padding: 16px 18px; }
+  .stem { font-weight: 600; margin-bottom: 10px; }
+  .opt { display: block; padding: 5px 8px; border-radius: 6px; cursor: pointer; }
+  .opt.selected { background: #dbeafe; outline: 1px solid #60a5fa; }
+  .bar { margin-top: 14px; }
+  .bar button { padding: 5px 14px; }
+  #bar { position: fixed; right: 16px; bottom: 16px; font: 12px/1.5 monospace; background: #111; color: #0f0; padding: 8px 10px; border-radius: 6px; white-space: pre-wrap; max-width: 46vw; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="q"></div>
+  <div class="bar"><button id="next">下一题</button></div>
+</div>
+<div id="bar">waiting</div>
+
+<script>
+  var POOL = [
+    ['下列哪个是质数？', ['4', '7', '9', '15'], 'B'],
+    ['HTTP 404 表示什么？', ['服务器错误', '资源不存在', '重定向', '请求超时'], 'B'],
+    ['TCP 属于 OSI 哪一层？', ['物理层', '网络层', '传输层', '应用层'], 'C'],
+    ['1 公里等于多少米？', ['100', '500', '1000', '10000'], 'C']
+  ];
+  var ANS = {};
+  POOL.forEach(function (p) { ANS[p[0]] = p[2]; });
+
+  var idx = 0;
+  var picked = {};
+  window.__clicks = 0;
+  window.__landAt = [];
+  window.__apiDoneAt = 0;
+
+  function render() {
+    var p = POOL[idx];
+    var html = '<div class="stem">第 ' + (idx + 1) + ' 题：' + p[0] + '</div>';
+    for (var k = 0; k < 4; k++) {
+      var L = 'ABCD'.charAt(k);
+      var on = picked[idx] === L ? ' selected' : '';
+      html += '<div class="opt' + on + '" data-l="' + L + '">' + L + '. ' + p[1][k] + '</div>';
+    }
+    document.getElementById('q').innerHTML = html;
+  }
+
+  document.getElementById('q').addEventListener('click', function (e) {
+    var o = e.target.closest && e.target.closest('.opt');
+    if (!o) return;
+    picked[idx] = o.dataset.l;
+    this.querySelectorAll('.opt').forEach(function (x) { x.classList.toggle('selected', x === o); });
+    window.__landAt.push({ t: performance.now(), idx: idx, apiDelay: Math.round(performance.now() - window.__apiDoneAt) });
+  });
+
+  document.getElementById('next').addEventListener('click', function () {
+    window.__clicks++;
+    if (idx >= POOL.length - 1) {
+      document.getElementById('app').innerHTML = '<div class="stem">已答完</div>';
+      return;
+    }
+    idx += 1;
+    render();
+  });
+
+  render();
+
+  window.chrome = {
+    runtime: {
+      connect: function () {
+        var port = {
+          _cb: null,
+          postMessage: function (msg) {
+            var text = String((msg && msg.text) || '');
+            var HEAD = '题目（JSON 数组，i 是题号）：\n';
+            var s = text.indexOf(HEAD);
+            var e = text.indexOf('\n\n逐题作答', s);
+            var items = [];
+            try { items = JSON.parse(text.slice(s + HEAD.length, e)); } catch (err) { items = []; }
+            var answers = items.map(function (it) {
+              return { i: it.i, answer: [ANS[String(it.stem || '').trim()] || 'A'], answerText: '', confidence: 0.95 };
+            });
+            var payload = JSON.stringify({ answers: answers });
+            setTimeout(function () {
+              window.__apiDoneAt = performance.now();
+              if (port._cb) port._cb({ type: 'done', text: payload });
+            }, 8);
+          },
+          onMessage: { addListener: function (fn) { port._cb = fn; } },
+          onDisconnect: { addListener: function () {} },
+          disconnect: function () {}
+        };
+        return port;
+      },
+      sendMessage: function () { return Promise.resolve({}); },
+      storage: { local: { get: function () { return Promise.resolve({}); }, set: function () { return Promise.resolve(); } } }
+    }
+  };
+</script>
+<script src="../content/auto.js"></script>
+<script>
+  window.addEventListener('load', async function () {
+    var bar = document.getElementById('bar');
+    var A = window.__aisAuto;
+    var t0 = performance.now();
+    var r = await A.runAll({ pace: 'fast' });
+    var total = Math.round(performance.now() - t0);
+
+    var lands = window.__landAt.slice();
+    var gaps = [];
+    for (var j = 1; j < lands.length; j++) gaps.push(Math.round(lands[j].t - lands[j - 1].t));
+    var maxApiDelay = 0;
+    lands.forEach(function (x) { if (x.apiDelay > maxApiDelay) maxApiDelay = x.apiDelay; });
+    var correct = 0;
+    Object.keys(picked).forEach(function (k) { if (picked[k] === POOL[Number(k)][2]) correct += 1; });
+
+    window.__result = {
+      solved: r.solved,
+      failed: r.failed.length,
+      correct: correct,
+      lands: lands.length,
+      gaps: gaps,
+      maxApiDelay: maxApiDelay,
+      clicks: window.__clicks,
+      total: total
+    };
+    bar.textContent = 'solved ' + r.solved + ' / correct ' + correct + ' / gaps ' + gaps.join(',') +
+      ' / maxApiDelay ' + maxApiDelay + ' / clicks ' + window.__clicks + ' / total ' + total;
+    document.title = 'DONE';
+  });
+</script>
+</body>
+</html>

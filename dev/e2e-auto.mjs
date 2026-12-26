@@ -37,6 +37,36 @@ const CASES = [
     want: (x) => x.count === 30 && x.first.every((q) => !/第 \d+ 题|1分|上一题|下一题/.test(q.stem)) && (q0 = x.first[0]).opts.length === 4
   },
   {
+    file: 'fill-exam.html',
+    name: 'fill',
+    want: (x) => x.detected === 5 && x.solved === 5 && x.failed === 0 &&
+      x.single === '1000' && x.multi.join(',') === '3,3' &&
+      /HTTPS/.test(x.ed) && x.checked.join(',') === 'q1=B,q5=B'
+  },
+  {
+    file: 'rte-exam.html',
+    name: 'rte',
+    want: (x) => x.detected === 2 && x.solved === 2 && x.failed === 0 &&
+      /HTTPS/.test(x.dom) && x.same === true && x.checked.join(',') === 'q1=B'
+  },
+  {
+    file: 'istrusted-exam.html',
+    name: 'istrusted',
+    want: (x) => x.detected === 4 && x.solved === 4 && x.correct === 4 && x.failed === 0 &&
+      x.escalated >= 4 && x.rejected > 0 && x.nativeDown === true
+  },
+  {
+    file: 'pace-check.html',
+    name: 'pace',
+    want: (x) => x.short.p50 >= 4000 && x.short.p50 <= 9000 &&
+      x.long.p50 > x.short.p50 * 1.6 && x.short.max <= 42000 && x.long.max <= 42000
+  },
+  {
+    file: 'leak-audit.html',
+    name: 'leak',
+    want: (x) => x.on === true && x.rows.length >= 18 && x.rows.every((r) => r.ok)
+  },
+  {
     file: 'step-exam.html',
     name: 'step-btn',
     want: (x) => x.solved === 24 && x.screens === 24 && x.correct === 24 &&
@@ -53,6 +83,37 @@ const CASES = [
     name: 'rule',
     want: (x) => x.structAsked === 1 && x.ruleN === 12 && x.ruleRows === 12 &&
       x.solved === 12 && x.failed === 0 && x.correct === 12
+  },
+  {
+    file: 'fast-exam.html',
+    name: 'fast',
+    want: (x) => x.detected === 5 && x.solved === 5 && x.failed === 0 && x.correct === 5 &&
+      x.lands === 5 && x.fastDwell === 0 && x.humanMin >= 2200 && x.humanMax <= 42000 &&
+      x.firstDelay >= 0 && x.firstDelay <= 350 &&
+      x.gaps.length === 4 && x.gaps.every((g) => g >= 930 && g <= 2350) &&
+      /快速/.test(x.report) && x.total <= 11000
+  },
+  {
+    file: 'fast-step.html',
+    name: 'fast-step',
+    want: (x) => x.solved === 4 && x.failed === 0 && x.correct === 4 && x.lands === 4 &&
+      x.clicks === 4 && x.maxApiDelay >= 0 && x.maxApiDelay <= 350 &&
+      x.gaps.length === 3 && x.gaps.every((g) => g >= 980 && g <= 2400) && x.total <= 10000
+  },
+  {
+    file: 'opt-exam.html',
+    name: 'opt',
+    want: (x) => x.detected === 12 && x.solved === 12 && x.failed === 0 &&
+      x.rows.length === 12 &&
+      x.rows[0].opts.join('|') === 'A:A:4|B:B:7|C:C:9|D:D:15' &&
+      x.rows[1].opts.join('|') === 'A:A:100|B:B:500|C:C:1000|D:D:10000' &&
+      x.rows[2].opts.join('|') === 'A:A:鲨鱼|B:B:海豚|C:C:鳄鱼|D:D:青蛙' &&
+      x.rows[3].opts.join('|') === 'A:A:服务器错误|B:B:资源不存在|C:C:重定向|D:D:请求超时' &&
+      x.rows[5].mode === 'multi' && x.rows[4].mode === 'single' &&
+      x.q1 === 'B' && x.q2 === 'C1000' && x.q3 === '海豚' && x.q4 === '资源不存在' &&
+      x.q5 === '正确' && x.q6 === '2,8' && x.q7 === 'B,C' &&
+      x.q8 === 'C. 传输层' && x.q9 === 'B. 100℃' && x.q10 === 'B. O(log n)' &&
+      x.q11 === 'MySQL' && x.q12 === 'B. 3×10⁸ m/s'
   }
 ];
 

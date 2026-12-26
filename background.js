@@ -54,6 +54,7 @@ const DEFAULT_SETTINGS = {
   autoSearch: false,
   autoBlurStop: false,
   autoAdvance: true,
+  autoPace: 'human',
   autoGui: true,
   autoHidden: 'auto',
   autoBatch: 6,

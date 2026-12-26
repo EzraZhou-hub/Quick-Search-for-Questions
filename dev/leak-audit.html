@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>leak audit - 防切屏通道逐条体检</title>
+<style>
+  body { font: 14px/1.65 system-ui, "Microsoft YaHei"; margin: 22px; background: #0f1115; color: #e6e9ef; }
+  h1 { font-size: 18px; margin: 0 0 6px; }
+  p { color: #9aa4b2; max-width: 80ch; margin: 0 0 14px; }
+  table { border-collapse: collapse; width: 100%; max-width: 900px; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 10px; border-bottom: 1px solid #232a34; }
+  th { color: #8b96a5; font-size: 12px; }
+  .ok { color: #52d273; }
+  .bad { color: #ff6b6b; }
+  code { background: #1b2028; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+</style>
+</head>
+<body>
+<h1>防切屏通道体检</h1>
+<p>每条都是"页面能用来抓切屏"的手段。期望值是「补丁生效后页面看不到」。带 <code>?off=1</code> 打开这一页，同一批断言会全部翻红——那正是没开隐身时被抓住的样子。</p>
+<div id="env" style="margin-bottom:14px;color:#f0b429"></div>
+<table>
+  <thead><tr><th style="width:34%">检测手段</th><th style="width:16%">期望</th><th style="width:16%">实际</th><th>结果</th></tr></thead>
+  <tbody id="rows"></tbody>
+</table>
+
+<script>
+  if (!/[?&]off=1/.test(location.search)) {
+    document.write('<script src="../content/stealth.js"><\/script>');
+  }
+</script>
+<script>
+(function () {
+  'use strict';
+  var rows = [];
+  function rec(name, expect, got, extra) {
+    rows.push({ name: name, expect: expect, got: got, ok: got === expect, extra: extra || '' });
+  }
+
+  var RAW = window.__AQ_RAW__ || null;
+  var on = !/[?&]off=1/.test(location.search);
+  document.getElementById('env').textContent = on
+    ? '模式：隐身补丁已加载' + (RAW ? '（原生探针可用）' : '')
+    : '模式：补丁已关闭（对照）';
+
+  /* ---------- 1. 事件通道 ---------- */
+  function probeEvent(name, target, type, makeEvent, expect) {
+    var n = 0;
+    target.addEventListener(type, function () { n += 1; }, true);
+    try { target.dispatchEvent(makeEvent()); } catch (e) { /* ignore */ }
+    rec(name, expect, n === 0 ? '看不到' : '看到 ' + n + ' 次');
+  }
+
+  var Ev = function (t, opt) { return new Event(t, Object.assign({ bubbles: true, cancelable: true }, opt || {})); };
+
+  probeEvent('addEventListener("visibilitychange")', document, 'visibilitychange', function () { return Ev('visibilitychange'); }, '看不到');
+  probeEvent('addEventListener("blur") · window', window, 'blur', function () { return Ev('blur'); }, '看不到');
+  probeEvent('addEventListener("blur") · document(捕获)', document, 'blur', function () { return Ev('blur'); }, '看不到');
+  probeEvent('addEventListener("pagehide")', window, 'pagehide', function () { return Ev('pagehide'); }, '看不到');
+  probeEvent('fullscreenchange（退出全屏）', document, 'fullscreenchange', function () { return Ev('fullscreenchange'); }, '看不到');
+
+  // 窗口失焦后，聚焦元素还会冒泡一次 focusout：补丁只在这之后的 600ms 内吞
+  try { window.dispatchEvent(Ev('blur')); } catch (e) { /* ignore */ }
+  probeEvent('addEventListener("focusout")（真失焦后）', document, 'focusout', function () { return Ev('focusout'); }, '看不到');
+
+  // 对照组：这两条本来就应该放行，被吞了才叫坏
+  probeEvent('mouseleave（relatedTarget 非空）· 对照组', document, 'mouseleave', function () {
+    return new MouseEvent('mouseleave', { bubbles: false, relatedTarget: document.body });
+  }, '看到 1 次');
+  // 对照组：unload 在未被策略禁止的文档里必须照常注册
+  //（deepseek 那类设了 Permissions-Policy: unload=() 的站点才该被跳过）
+  (function () {
+    var n = 0;
+    window.addEventListener('unload', function () { n += 1; });
+    try { window.dispatchEvent(Ev('unload')); } catch (e) { /* ignore */ }
+    rec('addEventListener("unload") · 对照组', '看到 1 次', n === 0 ? '看不到' : '看到 ' + n + ' 次');
+  })();
+
+  (function () {
+    var box = document.createElement('div');
+    box.tabIndex = 0;
+    document.body.appendChild(box);
+    var n = 0;
+    box.addEventListener('blur', function () { n += 1; });
+    box.dispatchEvent(Ev('blur'));
+    rec('元素自己的 blur · 对照组', '看到 1 次', n === 0 ? '看不到' : '看到 ' + n + ' 次');
+    box.remove();
+  })();
+
+  /* ---------- 2. 状态通道 ---------- */
+  function probeGetter(name, proto, prop, expect) {
+    var d = Object.getOwnPropertyDescriptor(proto, prop);
+    if (!d || !d.get) { rec(name, expect, '没有 getter'); return; }
+    var out;
+    try {
+      // 拿一个假的 this 去调：原生 getter 会抛 TypeError，补丁过的直接返回常量
+      out = String(d.get.call({}));
+      rec(name + '（换 this 仍可调用）', expect, '值 ' + out);
+    } catch (e) {
+      rec(name + '（换 this 仍可调用）', expect, '抛 ' + e.name);
+    }
+  }
+  probeGetter('document.hidden', Document.prototype, 'hidden', '值 false');
+  probeGetter('document.visibilityState', Document.prototype, 'visibilityState', '值 visible');
+
+  rec('document.hasFocus()', 'true', String(document.hasFocus()));
+  rec('document.fullscreenElement（没进过全屏）', 'null', (function () {
+    try { return String(document.fullscreenElement); } catch (e) { return '抛 ' + e.name; }
+  })());
+
+  /* ---------- 3. 指纹通道 ---------- */
+  function looksNative(fn) {
+    try { return /\[native code\]/.test(Function.prototype.toString.call(fn)); } catch (e) { return false; }
+  }
+  rec('addEventListener.toString()', '原生', looksNative(EventTarget.prototype.addEventListener) ? '原生' : '被改过');
+  rec('hasFocus.toString()', '原生', looksNative(Document.prototype.hasFocus) ? '原生' : '被改过');
+  rec('hidden getter.toString()', '原生', (function () {
+    var d = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden');
+    return d && d.get && looksNative(d.get) ? '原生' : '被改过';
+  })());
+  rec('MutationObserver.toString()', '原生', looksNative(window.MutationObserver) ? '原生' : '被改过');
+  rec('querySelectorAll("[data-aq]")', '0 个', document.querySelectorAll('[data-aq]').length + ' 个');
+
+  /* ---------- 4. 异步通道：多屏检测 ---------- */
+  function finish() {
+    window.__audit = { rows: rows, on: on };
+    window.__result = window.__audit;
+    var tb = document.getElementById('rows');
+    rows.forEach(function (r) {
+      var tr = document.createElement('tr');
+      tr.innerHTML = '<td>' + r.name + '</td><td>' + r.expect + '</td><td>' + r.got + '</td>' +
+        '<td class="' + (r.ok ? 'ok' : 'bad') + '">' + (r.ok ? '✓ 通过' : '✗ 漏了') + '</td>';
+      tb.appendChild(tr);
+    });
+    document.title = 'DONE';
+  }
+
+  if (typeof window.getScreenDetails !== 'function') {
+    rec('getScreenDetails()', '1 块屏', '没有这个 API');
+    finish();
+  } else {
+    window.getScreenDetails().then(function (d) {
+      var n = d && d.screens ? d.screens.length : '?';
+      rec('getScreenDetails()', '1 块屏', n === 1 ? '1 块屏' : n + ' 块屏');
+      finish();
+    }, function (e) {
+      rec('getScreenDetails()', '1 块屏', '拒绝 ' + (e && e.name));
+      finish();
+    });
+  }
+})();
+</script>
+</body>
+</html>
